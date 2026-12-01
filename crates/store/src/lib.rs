@@ -281,29 +281,7 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(resp
-            .items
-            .into_iter()
-            .filter(|i| i.kind == "app")
-            .map(|i| Item {
-                app_id: i.id,
-                header: model::art::header(i.id),
-                large: None,
-                name: i.name,
-                windows: i.platforms.windows,
-                price: i
-                    .price
-                    .map(|p| Price {
-                        discount: discount(p.initial, p.final_),
-                        initial: Some(p.initial),
-                        final_: Some(p.final_),
-                        currency: p.currency,
-                        ..Default::default()
-                    })
-                    // storesearch has no is_free: it leaves `price` out for free games.
-                    .unwrap_or(Price { final_: Some(0), ..Default::default() }),
-            })
-            .collect())
+        Ok(resp.items.into_iter().filter(|i| i.kind == "app").map(Item::from).collect())
     }
 
     pub async fn details(&self, id: AppId) -> Result<Details> {
@@ -475,6 +453,30 @@ struct RawSearchItem {
     platforms: RawPlatforms,
 }
 
+impl From<RawSearchItem> for Item {
+    fn from(i: RawSearchItem) -> Self {
+        Item {
+            app_id: i.id,
+            header: model::art::header(i.id),
+            large: None,
+            name: i.name,
+            windows: i.platforms.windows,
+            // No price is not "free": storesearch also leaves it out for paid
+            // games and has no is_free, so that price stays unknown.
+            price: i
+                .price
+                .map(|p| Price {
+                    discount: discount(p.initial, p.final_),
+                    initial: Some(p.initial),
+                    final_: Some(p.final_),
+                    currency: p.currency,
+                    ..Default::default()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct RawSearchPrice {
     currency: String,
@@ -602,6 +604,27 @@ struct RawRecs {
 
 #[cfg(test)]
 mod tests {
+    fn search_item(item: serde_json::Value) -> super::Item {
+        super::Item::from(serde_json::from_value::<super::RawSearchItem>(item).unwrap())
+    }
+
+    // storesearch leaves `price` out for paid games too (e.g. appid 320,
+    // `is_free: false` in appdetails), and has no field saying "free".
+    #[test]
+    fn search_without_price_is_unknown() {
+        let item = search_item(serde_json::json!({ "type": "app", "id": 320, "name": "Game" }));
+        assert_eq!(item.price.final_, None);
+        assert_eq!(item.price.label(), "");
+    }
+
+    #[test]
+    fn search_price_uses_its_currency() {
+        let price = serde_json::json!({ "currency": "BRL", "initial": 9996, "final": 7497 });
+        let item = search_item(serde_json::json!({ "type": "app", "id": 10, "name": "Game", "price": price }));
+        assert_eq!(item.price.label(), "R$ 74,97");
+        assert_eq!(item.price.original_label().as_deref(), Some("R$ 99,96"));
+    }
+
     #[test]
     fn discount_math() {
         assert_eq!(super::discount(2000, 1000), 50);
