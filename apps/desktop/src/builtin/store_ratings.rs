@@ -70,6 +70,8 @@ pub(super) fn page_access(rating: Rating, descriptors: Option<Option<&[u32]>>, h
 
 /// Games in one ratings request.
 const BATCH: usize = 100;
+/// Requests running at once; more games wait their turn, in asking order.
+const MAX_REQUESTS: usize = 2;
 
 /// Content ratings known so far and the games waiting for one, behind one
 /// lock: looking a game up and asking for it is a single step, so a rating
@@ -158,6 +160,7 @@ impl RatingBook {
 struct RatingQueue {
     asked: Vec<AppId>,
     in_flight: HashSet<AppId>,
+    requests: usize,
 }
 
 impl RatingQueue {
@@ -167,17 +170,25 @@ impl RatingQueue {
         }
     }
 
-    /// Everything asked for, in asking order, as requests to send now.
-    /// The games stay in flight until [`RatingQueue::done`].
+    /// What was asked for, in asking order, as requests to send now, as
+    /// long as fewer than [`MAX_REQUESTS`] run. The games stay in flight
+    /// until [`RatingQueue::done`].
     fn take_batches(&mut self) -> Vec<Vec<AppId>> {
-        self.in_flight.extend(self.asked.iter().copied());
-        std::mem::take(&mut self.asked).chunks(BATCH).map(<[AppId]>::to_vec).collect()
+        let mut out = Vec::new();
+        while self.requests < MAX_REQUESTS && !self.asked.is_empty() {
+            let batch: Vec<AppId> = self.asked.drain(..self.asked.len().min(BATCH)).collect();
+            self.in_flight.extend(batch.iter().copied());
+            self.requests += 1;
+            out.push(batch);
+        }
+        out
     }
 
     fn done(&mut self, ids: &[AppId]) {
         for id in ids {
             self.in_flight.remove(id);
         }
+        self.requests = self.requests.saturating_sub(1);
     }
 
     fn is_idle(&self) -> bool {
@@ -239,15 +250,19 @@ mod tests {
     }
 
     #[test]
-    fn many_games_go_out_in_batches_in_asking_order() {
+    fn many_games_go_out_a_few_requests_at_a_time_in_asking_order() {
         let mut q = RatingQueue::default();
         for id in (1..=250).rev() {
             q.ask(id);
         }
         let batches = q.take_batches();
-        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [100, 100, 50]);
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [100, 100], "more requests at once than the cap");
         assert_eq!(batches[0][0], 250);
-        assert!(!q.is_idle());
+        assert!(q.take_batches().is_empty());
+        q.done(&batches[0]);
+        let rest = q.take_batches();
+        assert_eq!(rest.iter().map(Vec::len).collect::<Vec<_>>(), [50]);
+        assert_eq!(rest[0][0], 50);
     }
 
     #[test]
