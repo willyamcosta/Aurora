@@ -4,6 +4,7 @@
 //! files Steam itself uses.
 
 use model::AppId;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,8 +37,33 @@ fn runtime_of(dir: &Path) -> Option<AppId> {
 }
 
 /// Every installed tool: Valve's Proton apps in the Steam libraries, then
-/// custom tools in `compatibilitytools.d` (the user's and the system's).
+/// custom tools in `compatibilitytools.d` (the user's and the system's) and
+/// in the folders `STEAM_EXTRA_COMPAT_TOOLS_PATHS` lists.
 pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
+    compat_tools_with(root, std::env::var_os("STEAM_EXTRA_COMPAT_TOOLS_PATHS").as_deref())
+}
+
+fn compat_tools_with(root: &Path, extra_paths: Option<&OsStr>) -> Vec<CompatTool> {
+    let mut out = valve_tools(root);
+    for base in tool_search_dirs(root, extra_paths) {
+        push_search_dir(&base, &mut out);
+    }
+    out
+}
+
+/// Where Steam looks for custom tools, in its order: a tool replaces an
+/// earlier one of the same name, so the Steam install's folder wins
+/// (ValveSoftware/steam-for-linux#6310).
+fn tool_search_dirs(root: &Path, extra_paths: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("/usr/share/steam/compatibilitytools.d"), PathBuf::from("/usr/local/share/steam/compatibilitytools.d")];
+    // Relative entries would depend on Aurora's working directory.
+    dirs.extend(extra_paths.map(std::env::split_paths).into_iter().flatten().filter(|p| p.is_absolute()));
+    dirs.push(root.join("compatibilitytools.d"));
+    dirs
+}
+
+/// Valve's own Proton apps installed in the Steam libraries.
+fn valve_tools(root: &Path) -> Vec<CompatTool> {
     let mut out = Vec::new();
     for lib in crate::library_folders(root).unwrap_or_default() {
         let apps = lib.join("steamapps");
@@ -58,33 +84,53 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
             }
         }
     }
-    let mut dirs = vec![root.join("compatibilitytools.d")];
-    dirs.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
-    dirs.push(PathBuf::from("/usr/local/share/steam/compatibilitytools.d"));
-    for base in dirs {
-        let Ok(entries) = std::fs::read_dir(&base) else { continue };
-        for e in entries.flatten() {
-            let folder = e.path();
-            if !folder.file_name().and_then(|n| n.to_str()).is_some_and(crate::is_valid_folder_name) {
-                continue;
-            }
-            let Some(m) = read_vdf(&folder.join("compatibilitytool.vdf")) else { continue };
-            let Some(tools) = m.obj("compatibilitytools").and_then(|c| c.obj("compat_tools")) else { continue };
-            for (name, v) in tools.iter() {
-                let Some(t) = v.as_obj() else { continue };
-                let dir = match t.str("install_path") {
-                    None | Some(".") => folder.clone(),
-                    Some(sub) if crate::is_valid_folder_name(sub) => folder.join(sub),
-                    Some(_) => continue,
-                };
-                if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name == name) {
-                    continue;
-                }
-                out.push(CompatTool { name: name.to_string(), display: t.str("display_name").unwrap_or(name).to_string(), runtime_app: runtime_of(&dir), dir });
-            }
+    out
+}
+
+/// The manifests in a search folder: any `*.vdf` directly in it (Nix points
+/// the variable at a tool's own folder; a standalone manifest may name an
+/// absolute install path), then each subfolder's `compatibilitytool.vdf`.
+fn push_search_dir(base: &Path, out: &mut Vec<CompatTool>) {
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name.ends_with(".vdf") && path.is_file() {
+            push_manifest_tools(&path, base, true, out);
+        } else if crate::is_valid_folder_name(name) && path.is_dir() {
+            push_manifest_tools(&path.join("compatibilitytool.vdf"), &path, false, out);
         }
     }
-    out
+}
+
+/// The tools a manifest declares, each replacing an earlier tool of its name.
+fn push_manifest_tools(manifest: &Path, folder: &Path, allow_absolute: bool, out: &mut Vec<CompatTool>) {
+    let Some(m) = read_vdf(manifest) else { return };
+    let Some(tools) = m.obj("compatibilitytools").and_then(|c| c.obj("compat_tools")) else { return };
+    for (name, v) in tools.iter() {
+        let Some(t) = v.as_obj() else { continue };
+        let Some(dir) = tool_dir(folder, t.str("install_path"), allow_absolute) else { continue };
+        if !dir.join("proton").is_file() {
+            continue;
+        }
+        out.retain(|x| x.name != name);
+        out.push(CompatTool { name: name.to_string(), display: t.str("display_name").unwrap_or(name).to_string(), runtime_app: runtime_of(&dir), dir });
+    }
+}
+
+fn tool_dir(folder: &Path, install_path: Option<&str>, allow_absolute: bool) -> Option<PathBuf> {
+    use std::path::Component;
+    match install_path {
+        None | Some(".") => Some(folder.to_path_buf()),
+        Some(sub) if crate::is_valid_folder_name(sub) => Some(folder.join(sub)),
+        Some(abs) if allow_absolute => {
+            let path = Path::new(abs);
+            let plain = path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+            (path.is_absolute() && plain).then(|| path.to_path_buf())
+        }
+        Some(_) => None,
+    }
 }
 
 /// Steam's internal name for one of its own Proton apps, from the app name:
@@ -265,6 +311,84 @@ mod tests {
         assert_eq!(tools.len(), 1, "accepted unsafe compat tools: {tools:?}");
         assert_eq!(tools[0].name, "GE-Proton-Test");
         assert!(app_dir(&root, 1628350).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn manifest(name: &str, install_path: &str) -> String {
+        format!("\"compatibilitytools\"\n{{\n\t\"compat_tools\"\n\t{{\n\t\t\"{name}\"\n\t\t{{\n\t\t\t\"install_path\"\t\"{install_path}\"\n\t\t\t\"display_name\"\t\"{name} display\"\n\t\t}}\n\t}}\n}}\n")
+    }
+
+    fn write_tool(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("compatibilitytool.vdf"), manifest(name, ".")).unwrap();
+    }
+
+    #[test]
+    fn finds_tools_in_steam_extra_compat_tools_paths() {
+        let root = std::env::temp_dir().join(format!("sir-compat-extra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Nix and similar packagers point the variable straight at a tool's folder.
+        let direct = root.join("store").join("ge-proton");
+        write_tool(&direct, "Direct-Proton");
+        // Steam also accepts a folder laid out like compatibilitytools.d.
+        let parent = root.join("tools");
+        write_tool(&parent.join("nested"), "Nested-Proton");
+        // Relative entries depend on the working directory, so they're skipped.
+        let relative = PathBuf::from("relative-tools");
+        let var = std::env::join_paths([direct.clone(), parent, relative]).unwrap();
+
+        let tools = compat_tools_with(&root, Some(&var));
+        let direct_tool = tools.iter().find(|t| t.name == "Direct-Proton").expect("tool in the variable's own folder");
+        assert_eq!(direct_tool.dir, direct);
+        assert_eq!(direct_tool.display, "Direct-Proton display");
+        assert!(tools.iter().any(|t| t.name == "Nested-Proton"), "tool below a listed folder: {tools:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn searches_in_steams_order_and_skips_relative_entries() {
+        let root = Path::new("/steam");
+        let var = std::env::join_paths(["/opt/a", "relative", "/opt/b"]).unwrap();
+        let dirs = tool_search_dirs(root, Some(&var));
+        let expected: Vec<PathBuf> = ["/usr/share/steam/compatibilitytools.d", "/usr/local/share/steam/compatibilitytools.d", "/opt/a", "/opt/b", "/steam/compatibilitytools.d"].iter().map(PathBuf::from).collect();
+        assert_eq!(dirs, expected);
+    }
+
+    #[test]
+    fn a_later_tool_replaces_an_earlier_one_of_the_same_name() {
+        let root = std::env::temp_dir().join(format!("sir-compat-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (first, second) = (root.join("first"), root.join("second"));
+        write_tool(&first, "Dup-Proton");
+        write_tool(&second, "Dup-Proton");
+        let var = std::env::join_paths([first, second.clone()]).unwrap();
+        let found = |tools: Vec<CompatTool>| tools.into_iter().filter(|t| t.name == "Dup-Proton").map(|t| t.dir).collect::<Vec<_>>();
+        assert_eq!(found(compat_tools_with(&root, Some(&var))), vec![second]);
+
+        let user = root.join("compatibilitytools.d").join("dup");
+        write_tool(&user, "Dup-Proton");
+        assert_eq!(found(compat_tools_with(&root, Some(&var))), vec![user], "the Steam install's folder wins");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_standalone_manifests_with_absolute_install_paths() {
+        let root = std::env::temp_dir().join(format!("sir-compat-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dist = root.join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("proton"), b"#!/bin/sh\n").unwrap();
+        let search = root.join("search");
+        std::fs::create_dir_all(&search).unwrap();
+        std::fs::write(search.join("proton-package.vdf"), manifest("Named-Proton", &dist.to_string_lossy())).unwrap();
+        let sneaky = format!("{}/../dist", search.display());
+        std::fs::write(search.join("sneaky.vdf"), manifest("Sneaky-Proton", &sneaky)).unwrap();
+        let var = std::env::join_paths([search]).unwrap();
+
+        let tools = compat_tools_with(&root, Some(&var));
+        assert_eq!(tools.iter().find(|t| t.name == "Named-Proton").map(|t| t.dir.clone()), Some(dist));
+        assert!(!tools.iter().any(|t| t.name == "Sneaky-Proton"), "absolute paths with .. are rejected");
         let _ = std::fs::remove_dir_all(&root);
     }
 
