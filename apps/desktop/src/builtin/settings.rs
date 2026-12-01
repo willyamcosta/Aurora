@@ -1187,15 +1187,14 @@ fn folders(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, restore: &mut Option<super::st
         w::empty(ui, t, icons::DRIVES, t!("No library folders found"), t!("Add a folder to install games into."));
     }
     for lib in &ctx.local.libraries {
-        let games: Vec<_> = ctx.local.games.iter().filter(|g| &g.library == lib).collect();
-        let size: u64 = games.iter().map(|g| g.size_on_disk).sum();
+        let installed = super::install_summary(ctx.state, ctx.local, Some(lib));
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(w::text(icons::DRIVES, 24.0, t.accent));
                 ui.vertical(|ui| {
                     ui.label(w::text_semibold(lib.display().to_string(), 14.5, t.text));
-                    ui.label(w::text(t!("{n} games · {size}", n = games.len(), size = ui::bytes(size)), 13.0, t.text_dim));
+                    ui.label(w::text(t!("{n} games · {size}", n = installed.games, size = ui::bytes(installed.bytes)), 13.0, t.text_dim));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if w::button(ui, t, Some(icons::FOLDER), t!("Open"), w::Kind::Secondary, w::Size::Sm).clicked() {

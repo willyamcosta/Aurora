@@ -100,6 +100,23 @@ pub fn installed_games<'a>(state: &'a client::State, local: &'a local::LocalStat
     entries(state, local).into_iter().filter(Entry::is_game).filter_map(|e| e.installed).collect()
 }
 
+/// What's installed, in one library folder or in all of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstallSummary {
+    /// Counted like [`installed_games`].
+    pub games: usize,
+    /// Every installed app: tools and soundtracks take space too.
+    pub bytes: u64,
+}
+
+pub fn install_summary(state: &client::State, local: &local::LocalState, library: Option<&std::path::Path>) -> InstallSummary {
+    let in_library = |g: &&model::InstalledGame| library.is_none_or(|lib| g.library == lib);
+    InstallSummary {
+        games: installed_games(state, local).into_iter().filter(in_library).count(),
+        bytes: local.games.iter().filter(in_library).map(|g| g.size_on_disk).sum(),
+    }
+}
+
 /// The games whose page data (store details, news…) is kept in memory: the
 /// most recently shown ones. Older games' data is dropped; it comes back
 /// from the disk cache (`store::disk`) when the game is shown again.
@@ -186,5 +203,14 @@ mod tests {
         let mut ids: Vec<_> = installed_games(&state, &local).iter().map(|g| g.app_id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [10, 11, 12, 30]);
+    }
+
+    #[test]
+    fn install_summary_counts_games_but_sizes_everything() {
+        let state = client::State { apps: Some([owned(10, "game"), owned(21, "music")].into_iter().map(|a| (a.app_id, a)).collect()), ..client::State::default() };
+        let in_lib = |app_id, lib: &str, size| InstalledGame { library: lib.into(), size_on_disk: size, ..on_disk(app_id, InstallState::Installed) };
+        let local = local::LocalState { games: vec![in_lib(10, "a", 100), in_lib(21, "a", 10), in_lib(30, "b", 1)], ..local::LocalState::default() };
+        assert_eq!(install_summary(&state, &local, Some("a".as_ref())), InstallSummary { games: 1, bytes: 110 });
+        assert_eq!(install_summary(&state, &local, None), InstallSummary { games: 2, bytes: 111 });
     }
 }

@@ -323,12 +323,7 @@ fn interpolate_shell_text(app: &SteamApp, template: &str) -> String {
         text = text.replace("{installed_count}", &installed.len().to_string());
     }
     if text.contains("{total_games}") {
-        let total = app
-            .state
-            .apps
-            .as_ref()
-            .map(|a| a.values().filter(|o| !o.is_dlc()).count())
-            .unwrap_or(app.local.games.len());
+        let total = crate::builtin::entries(&app.state, &app.local).iter().filter(|e| e.is_game()).count();
         text = text.replace("{total_games}", &total.to_string());
     }
     if text.contains("{online_friends}") {
