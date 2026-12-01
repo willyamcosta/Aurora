@@ -193,26 +193,30 @@ fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, fri
     ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (a.global_percent / 100.0).clamp(0.0, 1.0), 4.0)), CornerRadius::same(2), t.accent.gamma_multiply(0.7));
     ui.painter().text(egui::pos2(bar.right() + 8.0, bar.center().y), Align2::LEFT_CENTER, t!("{pct}% of players", pct = format!("{:.1}", a.global_percent)), w::font(11.0), t.text_faint);
     // Your column (and the friend's).
-    let status = |unlocked: bool, time: u64| -> (String, egui::Color32) {
-        if unlocked {
-            (if time > 0 { t!("Unlocked {date}", date = ui::date(time)) } else { t!("Unlocked").to_string() }, t.in_game)
-        } else {
-            (t!("Locked").to_string(), t.text_faint)
-        }
-    };
-    let (mine, c) = status(a.unlocked, a.unlock_time);
-    let col = if compare { r.right() - 170.0 } else { r.right() - 12.0 };
-    let align = if compare { Align2::RIGHT_CENTER } else { Align2::RIGHT_CENTER };
-    ui.painter().text(egui::pos2(col, r.center().y - 8.0), align, if a.unlocked { icons::CHECK } else { icons::LOCK_SIMPLE }, w::font(15.0), c);
-    ui.painter().text(egui::pos2(col, r.center().y + 10.0), align, mine, w::font(11.5), c);
+    status_column(ui, t, Some(a), !secret, if compare { r.right() - 170.0 } else { r.right() - 12.0 }, r);
     if compare {
-        let (theirs, c) = match other {
-            Some(o) => status(o.unlocked, o.unlock_time),
-            None => ("—".to_string(), t.text_faint),
-        };
-        let x = r.right() - 12.0;
-        ui.painter().text(egui::pos2(x, r.center().y - 8.0), Align2::RIGHT_CENTER, if other.is_some_and(|o| o.unlocked) { icons::CHECK } else { icons::LOCK_SIMPLE }, w::font(15.0), c);
-        ui.painter().text(egui::pos2(x, r.center().y + 10.0), Align2::RIGHT_CENTER, theirs, w::font(11.5), c);
+        status_column(ui, t, other, !secret, r.right() - 12.0, r);
         ui.painter().vline(r.right() - 160.0, (r.top() + 10.0)..=(r.bottom() - 10.0), egui::Stroke::new(1.0, t.border));
     }
+}
+
+/// One player's side: unlocked with its date, how far they are, or locked.
+/// A secret achievement's count would give away what it asks for.
+fn status_column(ui: &Ui, t: &Theme, a: Option<&Achievement>, reveal: bool, x: f32, r: Rect) {
+    let progress = a.and_then(|a| a.progress).filter(|_| reveal);
+    let (icon, text, c) = match a {
+        Some(a) if a.unlocked => {
+            let when = if a.unlock_time > 0 { t!("Unlocked {date}", date = ui::date(a.unlock_time)) } else { t!("Unlocked").to_string() };
+            (icons::CHECK, when, t.in_game)
+        }
+        Some(_) => (icons::LOCK_SIMPLE, progress.map_or_else(|| t!("Locked").to_string(), |p| p.label()), t.text_faint),
+        None => (icons::LOCK_SIMPLE, "—".to_string(), t.text_faint),
+    };
+    let p = ui.painter();
+    p.text(egui::pos2(x, r.center().y - 8.0), Align2::RIGHT_CENTER, icon, w::font(15.0), c);
+    p.text(egui::pos2(x, r.center().y + 10.0), Align2::RIGHT_CENTER, text, w::font(11.5), c);
+    let Some(progress) = progress else { return };
+    let bar = Rect::from_min_size(egui::pos2(x - 90.0, r.center().y + 22.0), vec2(90.0, 4.0));
+    p.rect_filled(bar, CornerRadius::same(2), t.border);
+    p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * progress.fraction(), 4.0)), CornerRadius::same(2), t.accent);
 }

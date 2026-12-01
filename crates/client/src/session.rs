@@ -3089,29 +3089,28 @@ impl Online {
             let schema_request = CPlayerGetGameAchievementsRequest { appid: Some(app_id), language: Some(language), hash_only: Some(false) };
             let user_request = CPlayerGetUserAchievementsRequest { steamid: Some(me), appid: Some(app_id) };
             let get_schema = conn.call::<_, CPlayerGetGameAchievementsResponse>("Player.GetGameAchievements#1", &schema_request);
-            let get_unlocks = async {
+            let get_player = async {
                 conn.call::<_, CPlayerGetUserAchievementsResponse>("Player.GetUserAchievements#1", &user_request)
                     .await
-                    .map(|m| m.achievements.iter().filter(|a| a.unlocked()).map(|a| (a.internal_key(), a.unlock_time() as u64)).collect::<HashMap<_, _>>())
+                    .map(|m| crate::achievement_list::by_key(&m))
                     .unwrap_or_default()
             };
             let is_new = |key: u32, time: u64| {
                 watch.as_ref().is_some_and(|(since, seen)| time != 0 && time >= *since && !seen.contains(&key))
             };
-            let (schema, unlocked) = if watch.is_some() {
-                let unlocked = get_unlocks.await;
-                if !unlocked.iter().any(|(&key, &time)| is_new(key, time)) {
+            let (schema, player) = if watch.is_some() {
+                let player = get_player.await;
+                if !player.iter().any(|(&key, a)| a.unlocked() && is_new(key, a.unlock_time() as u64)) {
                     return;
                 }
-                (get_schema.await, unlocked)
+                (get_schema.await, player)
             } else {
-                tokio::join!(get_schema, get_unlocks)
+                tokio::join!(get_schema, get_player)
             };
             let result = match schema {
                 Err(_) if watch.is_some() => return,
                 Err(e) => Err(e.to_string()),
                 Ok(schema) => {
-                    let image = |file: &str| if file.is_empty() { String::new() } else { format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app_id}/{file}") };
                     let mut achievements = Vec::new();
                     let list = schema
                         .achievements
@@ -3119,16 +3118,7 @@ impl Online {
                         .filter(|a| !a.archived())
                         .map(|a| {
                             let key = a.internal_key();
-                            let achievement = model::Achievement {
-                                name: a.localized_name().to_string(),
-                                description: a.localized_desc().to_string(),
-                                icon: image(a.icon()),
-                                icon_gray: image(a.icon_gray()),
-                                hidden: a.hidden(),
-                                unlocked: unlocked.contains_key(&key),
-                                unlock_time: unlocked.get(&key).copied().unwrap_or(0),
-                                global_percent: a.player_percent_unlocked().parse().unwrap_or(0.0),
-                            };
+                            let achievement = crate::achievement_list::convert(app_id, a, player.get(&key));
                             if is_new(key, achievement.unlock_time) {
                                 achievements.push((key, achievement.clone()));
                             }

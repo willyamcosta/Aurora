@@ -28,6 +28,7 @@ pub mod cloud;
 pub mod reviews;
 pub mod discovery;
 pub mod store_recs;
+mod achievement_list;
 pub mod wishlist;
 pub mod collections;
 pub mod regions;

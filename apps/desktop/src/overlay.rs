@@ -143,7 +143,7 @@ pub struct Overlay {
     /// Shared Hyprland open/restore state between the UI thread and placement task.
     #[cfg(target_os = "linux")]
     hypr_state: Arc<std::sync::Mutex<HyprOverlayState>>,
-    /// Data asked for this session.
+    /// Data asked for since the overlay last opened.
     asked: bool,
     /// What the Community window shows (with its own back history).
     community: crate::builtin::hub::HubView,
@@ -424,6 +424,9 @@ impl Overlay {
             self.close();
         } else {
             self.open = true;
+            // Each opening refreshes what may have changed while playing
+            // (achievement progress moves without any unlock).
+            self.asked = false;
             self.suspended = false;
             self.focused = false;
             self.had_focus = false;
@@ -886,16 +889,14 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     }
 }
 
-/// What the overview and achievements need, once per game session.
+/// What the overview and achievements need, each time the overlay opens.
 fn load_once(app: &mut SteamApp) {
     if !app.overlay.open || app.overlay.asked {
         return;
     }
     app.overlay.asked = true;
     if let Some((id, _)) = app.overlay.game {
-        if !app.state.achievement_list.contains_key(&id) {
-            app.client.send(Command::LoadAchievements { app_id: id, language: i18n::language().steam_name().into() });
-        }
+        app.client.send(Command::LoadAchievements { app_id: id, language: i18n::language().steam_name().into() });
         let me = app.state.steam_id;
         if me != 0 && !app.state.player_games.contains_key(&me) {
             app.client.send(Command::LoadPlayerGames { steam_id: me, language: i18n::language().steam_name().into() });

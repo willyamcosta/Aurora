@@ -1818,6 +1818,78 @@ pub struct Achievement {
     pub unlock_time: u64,
     /// Share of players who have it, 0..100.
     pub global_percent: f32,
+    /// How far you are, for a locked achievement that counts something.
+    #[serde(default)]
+    pub progress: Option<AchievementProgress>,
+}
+
+/// Progress toward an achievement, like "win 100 times: 37 / 100".
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct AchievementProgress {
+    pub current: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl AchievementProgress {
+    /// Only a range that grows from `min` to `max` can be shown as progress.
+    pub fn new(current: f64, min: f64, max: f64) -> Option<Self> {
+        (current.is_finite() && min.is_finite() && max.is_finite() && max > min).then(|| Self { current: current.clamp(min, max), min, max })
+    }
+
+    pub fn fraction(&self) -> f32 {
+        ((self.current - self.min) / (self.max - self.min)) as f32
+    }
+
+    /// "37 / 100" or "284,526 / 100,000,000", with decimals only for counts
+    /// that have them.
+    pub fn label(&self) -> String {
+        // Tiny ranges (like 0.04) need more than one decimal to say anything.
+        let decimals = if self.max.abs() < 1.0 { 2 } else { 1 };
+        format!("{} / {}", short_number(self.current, decimals), short_number(self.max, decimals))
+    }
+}
+
+fn short_number(v: f64, decimals: usize) -> String {
+    let rounded = format!("{:.*}", decimals, v.abs());
+    let (whole, fraction) = rounded.split_once('.').unwrap_or((&rounded, ""));
+    let mut out = String::from(if v < 0.0 && rounded.chars().any(|c| c.is_ascii_digit() && c != '0') { "-" } else { "" });
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        out.push('.');
+        out.push_str(fraction);
+    }
+    out
+}
+
+#[cfg(test)]
+mod achievement_progress_tests {
+    use super::AchievementProgress;
+
+    #[test]
+    fn progress_reads_as_a_count_toward_the_goal() {
+        let p = AchievementProgress::new(37.0, 0.0, 100.0).unwrap();
+        assert_eq!(p.label(), "37 / 100");
+        assert!((p.fraction() - 0.37).abs() < 1e-6);
+        assert_eq!(AchievementProgress::new(2.5, 0.0, 10.0).unwrap().label(), "2.5 / 10");
+        assert_eq!(AchievementProgress::new(284_526.0, 0.0, 100_000_000.0).unwrap().label(), "284,526 / 100,000,000");
+        assert_eq!(AchievementProgress::new(9.99, 0.0, 20.0).unwrap().label(), "10 / 20");
+        assert_eq!(AchievementProgress::new(0.01, 0.0, 0.04).unwrap().label(), "0.01 / 0.04");
+    }
+
+    #[test]
+    fn progress_stays_inside_its_range() {
+        assert_eq!(AchievementProgress::new(150.0, 0.0, 100.0).unwrap().current, 100.0);
+        assert_eq!(AchievementProgress::new(-3.0, 0.0, 100.0).unwrap().fraction(), 0.0);
+        assert!(AchievementProgress::new(0.0, 0.0, 0.0).is_none());
+        assert!(AchievementProgress::new(f64::NAN, 0.0, 10.0).is_none());
+    }
 }
 
 /// A game on someone's profile, with their playtime.

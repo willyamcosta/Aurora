@@ -1080,6 +1080,10 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             let hidden = a.hidden && !a.unlocked;
             let desc = if hidden { t!("Hidden until you unlock it").to_string() } else { a.description.clone() };
             let when = if a.unlocked && a.unlock_time > 0 { t!("Unlocked {date}", date = ui::date(a.unlock_time)) } else { t!("{pct}% of players have this", pct = format!("{:.1}", a.global_percent)) };
+            let when = match a.progress {
+                Some(p) if !a.unlocked && !hidden => format!("{}   ·   {when}", p.label()),
+                _ => when,
+            };
             p.text(pos2(f.view.left() + f.pad, y), Align2::LEFT_TOP, &a.name, w::font_bold(24.0 * s), f.t.text);
             paint::line(&p, pos2(f.view.left() + f.pad, y + 34.0 * s), Align2::LEFT_TOP, &format!("{desc}   ·   {when}"), w::font(19.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
         } else {

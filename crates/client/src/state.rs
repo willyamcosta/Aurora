@@ -436,7 +436,10 @@ impl State {
                     let unlocked = list.iter().filter(|a| a.unlocked).count() as u32;
                     self.achievements.insert(*app_id, (unlocked, list.len() as u32));
                 }
-                self.achievement_list.insert(*app_id, result.clone());
+                // A failed refresh (the overlay asks on every opening) keeps the list.
+                if result.is_ok() || !matches!(self.achievement_list.get(app_id), Some(Ok(_))) {
+                    self.achievement_list.insert(*app_id, result.clone());
+                }
             }
             Event::AchievementUnlocks { .. } | Event::GameAchievementsUnlocked { .. } => {}
             Event::AchievementProgress(list) => {
@@ -1300,5 +1303,22 @@ mod group_tests {
             skip_cloud: false,
         });
         assert_eq!(s.launching, None);
+    }
+}
+
+#[cfg(test)]
+mod achievement_list_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_refresh_keeps_the_list_already_shown() {
+        let mut state = State::default();
+        let list = vec![model::Achievement { name: "First".into(), ..Default::default() }];
+        state.apply(&Event::Achievements { app_id: 1, result: Ok(list) });
+        state.apply(&Event::Achievements { app_id: 1, result: Err("offline".into()) });
+        assert!(matches!(state.achievement_list.get(&1), Some(Ok(l)) if l.len() == 1));
+
+        state.apply(&Event::Achievements { app_id: 2, result: Err("offline".into()) });
+        assert!(matches!(state.achievement_list.get(&2), Some(Err(_))));
     }
 }
