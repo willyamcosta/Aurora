@@ -96,9 +96,7 @@ pub struct Store {
     /// (country, language) the caches were loaded with.
     locale: (String, String),
     /// Content descriptors per app, for the mature content filter.
-    /// `None`: couldn't be fetched, so treated as hidden until the store reloads.
-    ratings: Arc<Mutex<HashMap<AppId, Option<Vec<u32>>>>>,
-    rating_queue: Arc<Mutex<ratings::RatingQueue>>,
+    ratings: Arc<Mutex<ratings::RatingBook>>,
     /// Descriptor ids the user chose to hide.
     hidden: std::collections::BTreeSet<u32>,
     /// Mature pages the user chose to view this session.
@@ -183,7 +181,6 @@ impl Store {
             tags_asked: None,
             locale: ("us".into(), "english".into()),
             ratings: Default::default(),
-            rating_queue: Default::default(),
             hidden: [3, 4].into_iter().collect(),
             allowed: Default::default(),
             bar_query: String::new(),
@@ -274,12 +271,7 @@ impl Store {
     }
 
     pub(crate) fn retry_details(&mut self, id: AppId) {
-        {
-            let mut ratings = self.ratings.lock().unwrap();
-            if matches!(ratings.get(&id), Some(None)) {
-                ratings.remove(&id);
-            }
-        }
+        self.ratings.lock().unwrap().forget_failed_of(id);
         let api = self.api.clone();
         let slot = self.fetch(async move { api.refresh_details(id).await.map(Arc::new) });
         self.details.insert(id, slot);
@@ -388,7 +380,7 @@ impl Store {
             self.query = None;
             self.tv_search = None;
             self.tags = None;
-            self.ratings.lock().unwrap().clear();
+            self.ratings.lock().unwrap().forget_all();
         }
         true
     }
@@ -400,51 +392,39 @@ impl Store {
     }
 
     fn rating(&mut self, id: AppId) -> ratings::Rating {
-        content_rating(&self.ratings, &self.hidden, &self.rating_queue, id)
+        self.ratings.lock().unwrap().rate(id, &self.hidden)
     }
 
     /// Some game's rating couldn't be fetched (it's hidden until a retry).
     fn ratings_failed(&self) -> bool {
-        self.ratings.lock().unwrap().values().any(Option::is_none)
+        self.ratings.lock().unwrap().any_failed()
     }
 
     /// Ask again for the ratings that couldn't be fetched.
     pub(crate) fn retry_failed_ratings(&mut self) {
-        self.ratings.lock().unwrap().retain(|_, r| r.is_some());
+        self.ratings.lock().unwrap().forget_failed();
         self.reset_home();
     }
 
     /// Fetch content descriptors for everything that asked this frame.
     fn flush_ratings(&mut self) {
-        let batches = self.rating_queue.lock().unwrap().take_batches();
+        let batches = self.ratings.lock().unwrap().take_batches();
         for ids in batches {
             self.send_ratings(ids);
         }
     }
 
     fn send_ratings(&self, ids: Vec<AppId>) {
-        let (api, out, queue, ctx) = (self.api.clone(), self.ratings.clone(), self.rating_queue.clone(), self.egui.clone());
+        let (api, out, ctx) = (self.api.clone(), self.ratings.clone(), self.egui.clone());
         self.rt.spawn(async move {
-            let fetched = ratings::retried(ratings::RATINGS_RETRY, || api.browse(&ids)).await;
-            let mut m = out.lock().unwrap();
-            match fetched {
-                Ok(items) => {
-                    for id in &ids {
-                        m.insert(*id, Some(Vec::new()));
-                    }
-                    for i in items {
-                        m.insert(i.app_id, Some(i.content_descriptors));
-                    }
-                }
+            let answer = match ratings::retried(ratings::RATINGS_RETRY, || api.browse(&ids)).await {
+                Ok(items) => Some(items.into_iter().map(|i| (i.app_id, i.content_descriptors)).collect()),
                 Err(e) => {
                     tracing::warn!(games = ids.len(), "content ratings: {e}");
-                    for id in &ids {
-                        m.insert(*id, None);
-                    }
+                    None
                 }
-            }
-            drop(m);
-            queue.lock().unwrap().done(&ids);
+            };
+            out.lock().unwrap().publish(&ids, answer);
             ctx.request_repaint();
         });
     }
@@ -895,18 +875,6 @@ fn view_key(v: &View) -> String {
     }
 }
 
-/// [`Store::safe`] on separate fields, so it can run while others are borrowed.
-fn content_rating(ratings: &Mutex<HashMap<AppId, Option<Vec<u32>>>>, hidden: &std::collections::BTreeSet<u32>, queue: &Mutex<ratings::RatingQueue>, id: AppId) -> ratings::Rating {
-    match ratings.lock().unwrap().get(&id) {
-        Some(Some(ids)) if ids.iter().any(|d| hidden.contains(d)) => return ratings::Rating::Filtered,
-        Some(Some(_)) => return ratings::Rating::Show,
-        Some(None) => return ratings::Rating::Failed,
-        None => {}
-    }
-    queue.lock().unwrap().ask(id);
-    ratings::Rating::Unknown
-}
-
 /// How long the front page waits for the personal shelves before showing
 /// the featured games without them.
 const PICKS_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
@@ -1074,8 +1042,8 @@ impl Store {
         if matches!(picks, home::Picks::Pending) && self.home_layout.is_none() && waited < PICKS_WAIT {
             self.egui.request_repaint_after(PICKS_WAIT.saturating_sub(waited));
         }
-        let (ratings, hidden, queue) = (&self.ratings, &self.hidden, &self.rating_queue);
-        let mut rate = |id| content_rating(ratings, hidden, queue, id);
+        let (ratings, hidden) = (&self.ratings, &self.hidden);
+        let mut rate = |id| ratings.lock().unwrap().rate(id, hidden);
         let mut filter = home::Filter { rate: &mut rate, owned: &self.owned, failed: false };
         home::settle(self.home_layout.take(), front, picks, waited >= PICKS_WAIT, &mut filter)
     }
@@ -1367,7 +1335,7 @@ impl Store {
             Some(Ok(v)) if v.is_empty() => w::empty(ui, t, icons::SEARCH, t!("No results"), t!("Try a different name.")),
             Some(Ok(v)) => {
                 let v: Vec<_> = v.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-                if v.is_empty() && !self.rating_queue.lock().unwrap().is_idle() {
+                if v.is_empty() && !self.ratings.lock().unwrap().is_idle() {
                     w::loading(ui, t, t!("Searching…"));
                 }
                 for item in &v {
@@ -2176,8 +2144,8 @@ mod tests {
         let unknown = |r: &super::Rating| *r == super::Rating::Unknown;
         assert!(store.ratings_of(&[1, 2, 3]).values().all(unknown));
         assert!(store.ratings_of(&[4]).values().all(unknown));
-        let queue = store.rating_queue.lock().unwrap();
-        assert!((1..=4).all(|id| queue.in_flight(id)), "a game waited behind another game's request");
+        let book = store.ratings.lock().unwrap();
+        assert!((1..=4).all(|id| book.in_flight(id)), "a game waited behind another game's request");
     }
 
     #[test]
@@ -2186,7 +2154,8 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
         let hidden = *store.hidden.iter().next().unwrap();
-        store.ratings.lock().unwrap().extend([(1, None), (2, Some(vec![hidden])), (3, Some(Vec::new()))]);
+        store.ratings.lock().unwrap().publish(&[1], None);
+        store.ratings.lock().unwrap().publish(&[2, 3], Some(vec![(2, vec![hidden])]));
         assert_eq!([store.rating(1), store.rating(2), store.rating(3)], [Rating::Failed, Rating::Filtered, Rating::Show]);
         assert!(store.ratings_failed());
         store.retry_failed_ratings();

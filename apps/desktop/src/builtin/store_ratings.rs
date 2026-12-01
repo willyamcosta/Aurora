@@ -2,7 +2,7 @@
 //! showing games, so a request that keeps failing or stalls must end.
 
 use model::AppId;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::time::Duration;
@@ -71,17 +71,97 @@ pub(super) fn page_access(rating: Rating, descriptors: Option<Option<&[u32]>>, h
 /// Games in one ratings request.
 const BATCH: usize = 100;
 
-/// Games waiting for a content rating: asked for this frame, or already
-/// in a request. Requests run side by side, so a stalled one holds up only
-/// its own games.
+/// Content ratings known so far and the games waiting for one, behind one
+/// lock: looking a game up and asking for it is a single step, so a rating
+/// published in between is never asked for (and put at risk) again.
 #[derive(Default)]
-pub(super) struct RatingQueue {
+pub(super) struct RatingBook {
+    /// `None`: couldn't be fetched.
+    known: HashMap<AppId, Option<Vec<u32>>>,
+    queue: RatingQueue,
+}
+
+impl RatingBook {
+    /// The game's rating; asks for it when it isn't known.
+    pub fn rate(&mut self, id: AppId, hidden: &BTreeSet<u32>) -> Rating {
+        match self.known.get(&id) {
+            Some(Some(ids)) if ids.iter().any(|d| hidden.contains(d)) => Rating::Filtered,
+            Some(Some(_)) => Rating::Show,
+            Some(None) => Rating::Failed,
+            None => {
+                self.queue.ask(id);
+                Rating::Unknown
+            }
+        }
+    }
+
+    /// A request's answer: each game's descriptors, or `None` if it failed.
+    /// A failure never replaces a rating that is already known.
+    pub fn publish(&mut self, ids: &[AppId], answer: Option<Vec<(AppId, Vec<u32>)>>) {
+        match answer {
+            Some(rated) => {
+                for id in ids {
+                    self.known.insert(*id, Some(Vec::new()));
+                }
+                for (id, descriptors) in rated {
+                    self.known.insert(id, Some(descriptors));
+                }
+            }
+            None => {
+                for id in ids {
+                    self.known.entry(*id).or_insert(None);
+                }
+            }
+        }
+        self.queue.done(ids);
+    }
+
+    /// Requests to send now (see [`RatingQueue::take_batches`]).
+    pub fn take_batches(&mut self) -> Vec<Vec<AppId>> {
+        self.queue.take_batches()
+    }
+
+    /// No rating asked for or on the way.
+    pub fn is_idle(&self) -> bool {
+        self.queue.is_idle()
+    }
+
+    pub fn any_failed(&self) -> bool {
+        self.known.values().any(Option::is_none)
+    }
+
+    /// Forget the failed ratings, so they're asked for again.
+    pub fn forget_failed(&mut self) {
+        self.known.retain(|_, r| r.is_some());
+    }
+
+    /// Forget whether `id`'s rating failed, so it's asked for again.
+    pub fn forget_failed_of(&mut self, id: AppId) {
+        if matches!(self.known.get(&id), Some(None)) {
+            self.known.remove(&id);
+        }
+    }
+
+    /// Forget every rating (requests on the way still report back).
+    pub fn forget_all(&mut self) {
+        self.known.clear();
+    }
+
+    #[cfg(test)]
+    pub fn in_flight(&self, id: AppId) -> bool {
+        self.queue.in_flight.contains(&id)
+    }
+}
+
+/// Games waiting for a content rating: asked for, or already in a request.
+#[derive(Default)]
+struct RatingQueue {
     asked: Vec<AppId>,
     in_flight: HashSet<AppId>,
 }
 
 impl RatingQueue {
-    pub fn ask(&mut self, id: AppId) {
+    fn ask(&mut self, id: AppId) {
         if !self.in_flight.contains(&id) && !self.asked.contains(&id) {
             self.asked.push(id);
         }
@@ -89,24 +169,18 @@ impl RatingQueue {
 
     /// Everything asked for, in asking order, as requests to send now.
     /// The games stay in flight until [`RatingQueue::done`].
-    pub fn take_batches(&mut self) -> Vec<Vec<AppId>> {
+    fn take_batches(&mut self) -> Vec<Vec<AppId>> {
         self.in_flight.extend(self.asked.iter().copied());
         std::mem::take(&mut self.asked).chunks(BATCH).map(<[AppId]>::to_vec).collect()
     }
 
-    pub fn done(&mut self, ids: &[AppId]) {
+    fn done(&mut self, ids: &[AppId]) {
         for id in ids {
             self.in_flight.remove(id);
         }
     }
 
-    #[cfg(test)]
-    pub fn in_flight(&self, id: AppId) -> bool {
-        self.in_flight.contains(&id)
-    }
-
-    /// No rating asked for or on the way.
-    pub fn is_idle(&self) -> bool {
+    fn is_idle(&self) -> bool {
         self.asked.is_empty() && self.in_flight.is_empty()
     }
 }
@@ -174,6 +248,27 @@ mod tests {
         assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [100, 100, 50]);
         assert_eq!(batches[0][0], 250);
         assert!(!q.is_idle());
+    }
+
+    #[test]
+    fn a_failed_request_never_replaces_a_known_rating() {
+        let hidden = BTreeSet::from([4]);
+        let mut book = RatingBook::default();
+        book.publish(&[1], Some(vec![(1, vec![])]));
+        book.publish(&[1, 2], None);
+        assert_eq!(book.rate(1, &hidden), Rating::Show, "a good rating was overwritten by a failure");
+        assert_eq!(book.rate(2, &hidden), Rating::Failed);
+    }
+
+    #[test]
+    fn a_published_rating_is_not_asked_for_again() {
+        let hidden = BTreeSet::new();
+        let mut book = RatingBook::default();
+        assert_eq!(book.rate(1, &hidden), Rating::Unknown);
+        let sent = book.take_batches();
+        book.publish(&sent[0], Some(vec![]));
+        assert_eq!(book.rate(1, &hidden), Rating::Show);
+        assert!(book.take_batches().is_empty() && book.is_idle());
     }
 
     const QUICK: Retry = Retry { attempts: 3, timeout: Duration::from_millis(20), backoff: Duration::from_millis(1) };
