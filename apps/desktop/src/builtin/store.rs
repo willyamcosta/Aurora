@@ -28,6 +28,8 @@ mod micro;
 mod points;
 #[path = "store_home.rs"]
 mod home;
+#[path = "store_ratings.rs"]
+mod ratings;
 
 enum Load<T> {
     Loading,
@@ -93,7 +95,8 @@ pub struct Store {
     /// (country, language) the caches were loaded with.
     locale: (String, String),
     /// Content descriptors per app, for the mature content filter.
-    ratings: Arc<Mutex<HashMap<AppId, Vec<u32>>>>,
+    /// `None`: couldn't be fetched, so treated as hidden until the store reloads.
+    ratings: Arc<Mutex<HashMap<AppId, Option<Vec<u32>>>>>,
     ratings_pending: Vec<AppId>,
     ratings_busy: Arc<Mutex<bool>>,
     /// Descriptor ids the user chose to hide.
@@ -398,18 +401,25 @@ impl Store {
         let ids: Vec<AppId> = self.ratings_pending.drain(..).take(100).collect();
         let (api, out, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ratings_busy.clone(), self.egui.clone());
         self.rt.spawn(async move {
-            match api.browse(&ids).await {
+            let fetched = ratings::retried(ratings::RATINGS_RETRY, || api.browse(&ids)).await;
+            let mut m = out.lock().unwrap();
+            match fetched {
                 Ok(items) => {
-                    let mut m = out.lock().unwrap();
                     for id in &ids {
-                        m.insert(*id, Vec::new());
+                        m.insert(*id, Some(Vec::new()));
                     }
                     for i in items {
-                        m.insert(i.app_id, i.content_descriptors);
+                        m.insert(i.app_id, Some(i.content_descriptors));
                     }
                 }
-                Err(e) => tracing::warn!("content ratings: {e}"),
+                Err(e) => {
+                    tracing::warn!(games = ids.len(), "content ratings: {e}");
+                    for id in &ids {
+                        m.insert(*id, None);
+                    }
+                }
             }
+            drop(m);
             *busy.lock().unwrap() = false;
             ctx.request_repaint();
         });
@@ -851,9 +861,11 @@ fn view_key(v: &View) -> String {
 }
 
 /// [`Store::safe`] on separate fields, so it can run while others are borrowed.
-fn content_rating(ratings: &Mutex<HashMap<AppId, Vec<u32>>>, hidden: &std::collections::BTreeSet<u32>, pending: &mut Vec<AppId>, id: AppId) -> Option<bool> {
-    if let Some(ids) = ratings.lock().unwrap().get(&id) {
-        return Some(!ids.iter().any(|d| hidden.contains(d)));
+fn content_rating(ratings: &Mutex<HashMap<AppId, Option<Vec<u32>>>>, hidden: &std::collections::BTreeSet<u32>, pending: &mut Vec<AppId>, id: AppId) -> Option<bool> {
+    match ratings.lock().unwrap().get(&id) {
+        Some(Some(ids)) => return Some(!ids.iter().any(|d| hidden.contains(d))),
+        Some(None) => return Some(false),
+        None => {}
     }
     if !pending.contains(&id) {
         pending.push(id);
@@ -969,8 +981,7 @@ impl Store {
             Err(e) => {
                 w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
                 if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    self.front = None;
-                    self.reset_home();
+                    self.reload_front();
                 }
                 return;
             }
@@ -984,6 +995,13 @@ impl Store {
             w::skeleton(ui, t, r, t.corner());
             return;
         };
+        if layout.is_empty() {
+            w::empty(ui, t, icons::WARNING, t!("The store didn't load"), t!("Connection error"));
+            if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                self.reload_front();
+            }
+            return;
+        }
         if !layout.spotlight.is_empty() {
             if let Some(title) = &layout.spotlight_title {
                 ui.label(w::text_bold(title, 20.0, t.text));
@@ -1019,6 +1037,13 @@ impl Store {
         let mut safe = |id| content_rating(ratings, hidden, pending, id);
         let mut filter = home::Filter { safe: &mut safe, owned: &self.owned };
         home::settle(self.home_layout.take(), front, picks, waited >= PICKS_WAIT, &mut filter)
+    }
+
+    /// Load the front page again, retrying the games that couldn't be rated.
+    pub(crate) fn reload_front(&mut self) {
+        self.front = None;
+        self.ratings.lock().unwrap().retain(|_, r| r.is_some());
+        self.reset_home();
     }
 
     /// Lay the front page out again from fresh data.

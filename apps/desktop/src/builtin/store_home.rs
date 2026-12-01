@@ -25,6 +25,13 @@ pub(super) struct HomeLayout {
     picks_in: bool,
 }
 
+impl HomeLayout {
+    /// Nothing to show: every game is hidden, or none could be rated.
+    pub fn is_empty(&self) -> bool {
+        self.spotlight.is_empty() && self.shelves.iter().all(|s| s.items.is_empty())
+    }
+}
+
 /// What the front page knows about each game.
 pub(super) struct Filter<'a> {
     /// `Some(true)` = fine to show, `Some(false)` = hidden by the content
@@ -53,7 +60,11 @@ pub(super) fn settle(shown: Option<HomeLayout>, front: &(Vec<Item>, Vec<Section>
     }
     let personal = match picks {
         Picks::Pending if !waited_out => return None,
-        Picks::Ready(picks) => Some(personal_shelves(picks, filter)?),
+        // Unrated picks wait like missing ones, then go below the featured rows.
+        Picks::Ready(picks) => match personal_shelves(picks, filter) {
+            None if !waited_out => return None,
+            personal => personal,
+        },
         Picks::Pending | Picks::Unavailable => None,
     };
     let (spotlight, sections) = featured(front, filter)?;
@@ -182,5 +193,23 @@ mod tests {
         assert!(run(None, Picks::Unavailable, false, &owned, &|id| (id != 21).then_some(true)).is_none());
         let l = run(None, Picks::Unavailable, false, &owned, &|id| Some(id != 21)).unwrap();
         assert_eq!(ids(&l.shelves[1].items), [20, 22]);
+    }
+
+    #[test]
+    fn unrated_picks_dont_hold_back_the_featured_rows_after_the_wait() {
+        let owned = HashSet::new();
+        let picks = picks();
+        let featured_rated = |id: AppId| (id < 30).then_some(true);
+        let shown = run(None, Picks::Ready(&picks), true, &owned, &featured_rated).expect("featured page");
+        assert_eq!(ids(&shown.spotlight), [1, 2, 3]);
+        let after = run(Some(shown), Picks::Ready(&picks), true, &owned, &all_safe).unwrap();
+        assert_eq!(shelf_ids(&after), ["specials", "top_sellers", "you-ml", "you-friends"]);
+    }
+
+    #[test]
+    fn a_page_with_every_game_hidden_is_empty() {
+        let l = run(None, Picks::Unavailable, false, &HashSet::new(), &|_| Some(false)).unwrap();
+        assert!(l.is_empty());
+        assert!(!run(None, Picks::Unavailable, false, &HashSet::new(), &all_safe).unwrap().is_empty());
     }
 }
