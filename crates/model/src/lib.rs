@@ -224,12 +224,18 @@ pub struct DepotInfo {
 
 impl DepotInfo {
     pub fn manifest(&self, branch: &str) -> Option<(u64, u64)> {
-        self.manifests.iter().find(|m| m.0 == branch).or_else(|| self.manifests.iter().find(|m| m.0 == "public")).map(|m| (m.1, m.2))
+        self.manifest_entry(branch).map(|m| (m.1, m.2))
     }
 
+    /// Compressed size of the manifest [`Self::manifest`] picks: read from
+    /// that same branch only, so a branch never borrows public's size.
     pub fn download_size(&self, branch: &str) -> Option<u64> {
-        let sizes = &self.download_sizes;
-        sizes.iter().find(|m| m.0 == branch).or_else(|| sizes.iter().find(|m| m.0 == "public")).map(|m| m.1)
+        let resolved = &self.manifest_entry(branch)?.0;
+        self.download_sizes.iter().find(|m| &m.0 == resolved).map(|m| m.1)
+    }
+
+    fn manifest_entry(&self, branch: &str) -> Option<&(String, u64, u64)> {
+        self.manifests.iter().find(|m| m.0 == branch).or_else(|| self.manifests.iter().find(|m| m.0 == "public"))
     }
 }
 
@@ -3278,5 +3284,24 @@ pub fn contains_ignore_case(text: &str, lowercase_query: &str) -> bool {
         text.as_bytes().windows(lowercase_query.len()).any(|w| w.eq_ignore_ascii_case(lowercase_query.as_bytes()))
     } else {
         text.to_lowercase().contains(lowercase_query)
+    }
+}
+
+#[cfg(test)]
+mod depot_size_tests {
+    use super::*;
+
+    #[test]
+    fn download_size_comes_from_the_same_branch_as_the_manifest() {
+        let depot = DepotInfo {
+            manifests: vec![("public".into(), 1, 1000), ("beta".into(), 2, 2000)],
+            download_sizes: vec![("public".into(), 300)],
+            ..Default::default()
+        };
+        assert_eq!(depot.manifest("beta"), Some((2, 2000)));
+        assert_eq!(depot.download_size("beta"), None, "beta's size is unknown, not public's");
+        assert_eq!(depot.download_size("public"), Some(300));
+        // A branch without its own manifest installs public's, so it costs public's download.
+        assert_eq!(depot.download_size("other"), Some(300));
     }
 }
