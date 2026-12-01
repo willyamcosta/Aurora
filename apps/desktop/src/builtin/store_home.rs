@@ -25,8 +25,8 @@ pub(super) struct HomeLayout {
     pub shelves: Vec<Section>,
     /// The personal shelves are in (they're added once, when they arrive).
     picks_in: bool,
-    /// Some of its games were left out because their rating couldn't be fetched.
-    pub failed: bool,
+    /// Games left out because their rating couldn't be fetched.
+    pub failed: Vec<AppId>,
 }
 
 impl HomeLayout {
@@ -40,8 +40,8 @@ impl HomeLayout {
 pub(super) struct Filter<'a> {
     pub rate: &'a mut dyn FnMut(AppId) -> Rating,
     pub owned: &'a HashSet<AppId>,
-    /// Set when a game is left out because its rating couldn't be fetched.
-    pub failed: bool,
+    /// Games left out because their rating couldn't be fetched.
+    pub failed: Vec<AppId>,
 }
 
 /// The layout to show this frame. `None` = not ready yet (show a placeholder).
@@ -59,7 +59,11 @@ pub(super) fn settle(shown: Option<HomeLayout>, front: &(Vec<Item>, Vec<Section>
             personal.retain(|s| !present.contains(&s.id));
             layout.shelves.extend(personal);
             layout.picks_in = true;
-            layout.failed |= filter.failed;
+            for id in filter.failed.drain(..) {
+                if !layout.failed.contains(&id) {
+                    layout.failed.push(id);
+                }
+            }
         }
         return Some(layout);
     }
@@ -75,7 +79,7 @@ pub(super) fn settle(shown: Option<HomeLayout>, front: &(Vec<Item>, Vec<Section>
         return None;
     }
     let (spotlight, sections) = featured?;
-    Some(HomeLayout { failed: filter.failed, ..compose(personal, spotlight, sections) })
+    Some(HomeLayout { failed: std::mem::take(&mut filter.failed), ..compose(personal, spotlight, sections) })
 }
 
 /// Personal shelves without owned or filtered games; short ones are dropped.
@@ -109,7 +113,8 @@ fn keep(items: &[Item], filter: &mut Filter, known: &mut bool, drop_owned: bool)
             Rating::Unknown => *known = false,
             Rating::Show if !(drop_owned && filter.owned.contains(&i.app_id)) => out.push(i.clone()),
             Rating::Show | Rating::Filtered => {}
-            Rating::Failed => filter.failed = true,
+            Rating::Failed if !filter.failed.contains(&i.app_id) => filter.failed.push(i.app_id),
+            Rating::Failed => {}
         }
     }
     out
@@ -123,7 +128,7 @@ fn compose(personal: Option<Vec<Section>>, spotlight: Vec<Item>, sections: Vec<S
         Some(first) => (Some(first.title), first.items.into_iter().take(10).collect()),
         None => (None, spotlight),
     };
-    HomeLayout { spotlight_title, spotlight, shelves: personal.chain(sections).collect(), picks_in, failed: false }
+    HomeLayout { spotlight_title, spotlight, shelves: personal.chain(sections).collect(), picks_in, failed: Vec::new() }
 }
 
 #[cfg(test)]
@@ -156,7 +161,7 @@ mod tests {
 
     fn run(shown: Option<HomeLayout>, picks: Picks, waited_out: bool, owned: &HashSet<AppId>, rated: &dyn Fn(AppId) -> Rating) -> Option<HomeLayout> {
         let mut rate = |id| rated(id);
-        settle(shown, &front(), picks, waited_out, &mut Filter { rate: &mut rate, owned, failed: false })
+        settle(shown, &front(), picks, waited_out, &mut Filter { rate: &mut rate, owned, failed: Vec::new() })
     }
 
     fn all_safe(_: AppId) -> Rating {
@@ -228,7 +233,7 @@ mod tests {
                 asked.borrow_mut().push(id);
                 Rating::Unknown
             };
-            assert!(settle(None, &front(), p, false, &mut Filter { rate: &mut rate, owned: &HashSet::new(), failed: false }).is_none());
+            assert!(settle(None, &front(), p, false, &mut Filter { rate: &mut rate, owned: &HashSet::new(), failed: Vec::new() }).is_none());
             let asked = asked.into_inner();
             assert_eq!(asked.iter().take(9).copied().collect::<Vec<_>>(), [1, 2, 3, 10, 11, 12, 20, 21, 22]);
         }
@@ -245,9 +250,10 @@ mod tests {
     fn games_that_couldnt_be_rated_are_told_apart_from_filtered_ones() {
         let owned = HashSet::new();
         let filtered = run(None, Picks::Unavailable, false, &owned, &|_| Rating::Filtered).unwrap();
-        assert!(filtered.is_empty() && !filtered.failed, "a page the filter emptied looks like a failure");
+        assert!(filtered.is_empty() && filtered.failed.is_empty(), "a page the filter emptied looks like a failure");
         let some_failed = run(None, Picks::Unavailable, false, &owned, &all_but(21, Rating::Failed)).unwrap();
-        assert!(!some_failed.is_empty() && some_failed.failed, "a failed rating went unnoticed");
+        assert!(!some_failed.is_empty(), "the rest of the page didn't show");
+        assert_eq!(some_failed.failed, [21], "a failed rating went unnoticed");
         assert_eq!(ids(&some_failed.shelves[1].items), [20, 22]);
     }
 }

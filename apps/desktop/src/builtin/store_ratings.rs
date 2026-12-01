@@ -128,19 +128,12 @@ impl RatingBook {
         self.queue.is_idle()
     }
 
-    pub fn any_failed(&self) -> bool {
-        self.known.values().any(Option::is_none)
-    }
-
-    /// Forget the failed ratings, so they're asked for again.
-    pub fn forget_failed(&mut self) {
-        self.known.retain(|_, r| r.is_some());
-    }
-
-    /// Forget whether `id`'s rating failed, so it's asked for again.
-    pub fn forget_failed_of(&mut self, id: AppId) {
-        if matches!(self.known.get(&id), Some(None)) {
-            self.known.remove(&id);
+    /// Forget the failed ratings among `ids`, so they're asked for again.
+    pub fn forget_failed_of(&mut self, ids: &[AppId]) {
+        for id in ids {
+            if matches!(self.known.get(id), Some(None)) {
+                self.known.remove(id);
+            }
         }
     }
 

@@ -1329,17 +1329,17 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         // is, moving everything after them under the cursor: wait for all.
         None => store_skeleton(ui, f, &mut y),
         Some(Ok((_, ratings))) if !ratings_known(&ratings) => store_skeleton(ui, f, &mut y),
-        Some(Err(e)) => store_error(bp, ui, f, &mut y, &i18n::tr_dyn(&e)),
+        Some(Err(e)) => store_error(bp, ui, f, &mut y, &i18n::tr_dyn(&e), &[]),
         Some(Ok((front, ratings))) => match store_tab_outcome(&front.0, &front.1, &ratings) {
-            StoreTab::AllFailed => store_error(bp, ui, f, &mut y, t!("Connection error")),
+            StoreTab::AllFailed(failed) => store_error(bp, ui, f, &mut y, t!("Connection error"), &failed),
             StoreTab::AllFiltered => {
                 empty(bp, ui, f, y, icons::SLIDERS, t!("Nothing to show with this filter."), "", None);
                 y += 400.0 * s;
             }
-            StoreTab::Tiles { some_failed } => {
+            StoreTab::Tiles { failed } => {
                 y = store_tiles(bp, ui, f, y, &front, &ratings);
-                if some_failed {
-                    store_ratings_retry(bp, ui, f, &mut y);
+                if !failed.is_empty() {
+                    store_ratings_retry(bp, ui, f, &mut y, &failed);
                 }
             }
         },
@@ -1382,7 +1382,7 @@ fn store_tiles(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, mut y: f32, fron
 
 /// Some tiles are left out because their rating couldn't be fetched: say so
 /// and offer to ask again.
-fn store_ratings_retry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32) {
+fn store_ratings_retry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, failed: &[AppId]) {
     let s = f.s;
     let at = pos2(f.view.left() + f.pad, *y);
     ui.painter().text(at, Align2::LEFT_TOP, t!("Some games are hidden because their content rating couldn't be loaded."), w::font(21.0 * s), f.t.text_dim);
@@ -1390,15 +1390,15 @@ fn store_ratings_retry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut 
     let width = paint::pill_width(ui, true, label, s);
     let (_, hit) = button(bp, ui, f, Id::unique("bp-store-ratings-retry"), at + vec2(0.0, 40.0 * s), width, Some(icons::REFRESH), label, Kind::Secondary, None);
     if hit.activated {
-        with_store(f.app, f.actions, |store, _| store.retry_failed_ratings());
+        with_store(f.app, f.actions, |store, _| store.retry_ratings(failed));
     }
     *y += 120.0 * s;
 }
 
 /// Nothing to show: say why and offer to load the store again.
-fn store_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, body: &str) {
+fn store_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, body: &str, failed: &[AppId]) {
     if empty(bp, ui, f, *y, icons::WARNING, t!("The store couldn't load"), body, Some((icons::REFRESH, t!("Try again")))) == Some(true) {
-        with_store(f.app, f.actions, |store, _| store.reload_front());
+        with_store(f.app, f.actions, |store, _| store.reload_front(failed));
     }
     *y += 400.0 * f.s;
 }
@@ -1420,28 +1420,36 @@ fn ratings_known(ratings: &std::collections::HashMap<AppId, Rating>) -> bool {
 /// What the store tab can show once every rating is known.
 #[derive(Debug, PartialEq)]
 enum StoreTab {
-    Tiles { some_failed: bool },
+    /// Some tiles show; `failed` are left out because they couldn't be rated.
+    Tiles { failed: Vec<AppId> },
     /// The content filter hid every game.
     AllFiltered,
     /// No game could be rated.
-    AllFailed,
+    AllFailed(Vec<AppId>),
 }
 
 fn store_tab_outcome(featured: &[store::Item], sections: &[store::Section], ratings: &std::collections::HashMap<AppId, Rating>) -> StoreTab {
     let shelves = sections.iter().filter(|s| !s.items.is_empty()).take(6);
-    let (mut any_shown, mut some_failed) = (false, false);
-    for item in featured.iter().chain(shelves.flat_map(|s| s.items.iter())) {
-        match ratings.get(&item.app_id) {
-            Some(Rating::Show) => any_shown = true,
-            Some(Rating::Failed) => some_failed = true,
-            _ => {}
+    let ids: Vec<AppId> = featured.iter().chain(shelves.flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
+    let failed = failed_ids(&ids, ratings);
+    let any_shown = ids.iter().any(|id| ratings.get(id) == Some(&Rating::Show));
+    match (any_shown, failed.is_empty()) {
+        (true, _) => StoreTab::Tiles { failed },
+        (false, false) => StoreTab::AllFailed(failed),
+        (false, true) => StoreTab::AllFiltered,
+    }
+}
+
+/// The games among `ids` left out because their rating couldn't be fetched,
+/// once each, in order.
+fn failed_ids(ids: &[AppId], ratings: &std::collections::HashMap<AppId, Rating>) -> Vec<AppId> {
+    let mut failed: Vec<AppId> = Vec::new();
+    for id in ids {
+        if ratings.get(id) == Some(&Rating::Failed) && !failed.contains(id) {
+            failed.push(*id);
         }
     }
-    match (any_shown, some_failed) {
-        (true, _) => StoreTab::Tiles { some_failed },
-        (false, true) => StoreTab::AllFailed,
-        (false, false) => StoreTab::AllFiltered,
-    }
+    failed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2011,6 +2019,10 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 store_tile(bp, ui, f, r, &hit, i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
             }
             y += 90.0 * s;
+            let failed = failed_ids(&ids, &ratings);
+            if !failed.is_empty() {
+                store_ratings_retry(bp, ui, f, &mut y, &failed);
+            }
         }
     }
     y - top + 20.0 * s
@@ -2730,8 +2742,16 @@ mod store_tab_tests {
     fn store_tab_tells_filtered_games_from_failed_ratings() {
         use Rating::{Failed, Filtered, Show};
         assert_eq!(outcome([Filtered, Filtered, Filtered]), StoreTab::AllFiltered);
-        assert_eq!(outcome([Failed, Filtered, Failed]), StoreTab::AllFailed);
-        assert_eq!(outcome([Show, Failed, Filtered]), StoreTab::Tiles { some_failed: true });
-        assert_eq!(outcome([Show, Filtered, Show]), StoreTab::Tiles { some_failed: false });
+        assert_eq!(outcome([Failed, Filtered, Failed]), StoreTab::AllFailed(vec![1, 3]));
+        assert_eq!(outcome([Show, Failed, Filtered]), StoreTab::Tiles { failed: vec![2] });
+        assert_eq!(outcome([Show, Filtered, Show]), StoreTab::Tiles { failed: vec![] });
+    }
+
+    /// Search drops results it couldn't rate; the retry offers exactly those.
+    #[test]
+    fn search_results_offer_a_retry_for_the_games_left_out() {
+        use Rating::{Failed, Filtered, Show};
+        let ratings = [(7, Show), (8, Failed), (9, Filtered), (10, Failed)].into_iter().collect();
+        assert_eq!(failed_ids(&[10, 7, 8, 9, 8], &ratings), [10, 8]);
     }
 }

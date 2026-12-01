@@ -97,6 +97,10 @@ pub struct Store {
     locale: (String, String),
     /// Content descriptors per app, for the mature content filter.
     ratings: Arc<Mutex<ratings::RatingBook>>,
+    /// Games whose rating failed, seen by the view drawn this frame.
+    failed_seen: Vec<AppId>,
+    /// The same for the last frame drawn: what the retry notice offers.
+    failed_shown: Vec<AppId>,
     /// Descriptor ids the user chose to hide.
     hidden: std::collections::BTreeSet<u32>,
     /// Mature pages the user chose to view this session.
@@ -181,6 +185,8 @@ impl Store {
             tags_asked: None,
             locale: ("us".into(), "english".into()),
             ratings: Default::default(),
+            failed_seen: Vec::new(),
+            failed_shown: Vec::new(),
             hidden: [3, 4].into_iter().collect(),
             allowed: Default::default(),
             bar_query: String::new(),
@@ -271,7 +277,7 @@ impl Store {
     }
 
     pub(crate) fn retry_details(&mut self, id: AppId) {
-        self.ratings.lock().unwrap().forget_failed_of(id);
+        self.retry_ratings(&[id]);
         let api = self.api.clone();
         let slot = self.fetch(async move { api.refresh_details(id).await.map(Arc::new) });
         self.details.insert(id, slot);
@@ -392,18 +398,25 @@ impl Store {
     }
 
     fn rating(&mut self, id: AppId) -> ratings::Rating {
-        self.ratings.lock().unwrap().rate(id, &self.hidden)
+        let rating = self.ratings.lock().unwrap().rate(id, &self.hidden);
+        if rating == ratings::Rating::Failed && !self.failed_seen.contains(&id) {
+            self.failed_seen.push(id);
+        }
+        rating
     }
 
-    /// Some game's rating couldn't be fetched (it's hidden until a retry).
-    fn ratings_failed(&self) -> bool {
-        self.ratings.lock().unwrap().any_failed()
+    /// Ask again for these games' ratings, if they couldn't be fetched.
+    pub(crate) fn retry_ratings(&mut self, ids: &[AppId]) {
+        self.ratings.lock().unwrap().forget_failed_of(ids);
     }
 
-    /// Ask again for the ratings that couldn't be fetched.
-    pub(crate) fn retry_failed_ratings(&mut self) {
-        self.ratings.lock().unwrap().forget_failed();
-        self.reset_home();
+    /// The failed games this frame's view saw become what the retry notice
+    /// offers. `true` when that changed (draw again to show it).
+    fn end_rating_frame(&mut self) -> bool {
+        let seen = std::mem::take(&mut self.failed_seen);
+        let changed = seen != self.failed_shown;
+        self.failed_shown = seen;
+        changed
     }
 
     /// Fetch content descriptors for everything that asked this frame.
@@ -714,6 +727,8 @@ impl Extension for Store {
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         self.drawn_frame = self.frames;
+        // Only what this view rates counts (Big Picture rates games too).
+        self.failed_seen.clear();
         if let Some(arg) = self.nav_out.take() {
             ctx.navigate("store", arg);
         }
@@ -776,8 +791,9 @@ impl Extension for Store {
                 view => {
                     ui.add_space(8.0);
                     w::centered(ui, 1200.0, 28.0, |ui| {
-                        if view != View::Home && self.ratings_failed() {
-                            self.ratings_notice(ui, &t);
+                        if view != View::Home && !self.failed_shown.is_empty() {
+                            let failed = self.failed_shown.clone();
+                            self.ratings_notice(ui, &t, &failed);
                         }
                         match view {
                             View::Home => self.home(ui, &t),
@@ -804,6 +820,9 @@ impl Extension for Store {
             }
         }
         self.flush_ratings();
+        if self.end_rating_frame() {
+            ui.ctx().request_repaint();
+        }
         self.micro_end_frame();
         self.gift_dialog(ui, &t, ctx);
         self.cart_popup_ui(ui, &t, ctx);
@@ -983,7 +1002,7 @@ impl Store {
             Err(e) => {
                 w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
                 if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    self.reload_front();
+                    self.reload_front(&[]);
                 }
                 return;
             }
@@ -997,18 +1016,19 @@ impl Store {
             w::skeleton(ui, t, r, t.corner());
             return;
         };
-        if layout.is_empty() && !layout.failed {
+        if layout.is_empty() && layout.failed.is_empty() {
             w::empty(ui, t, icons::SLIDERS, t!("Nothing to show with this filter."), "");
             return;
         }
         if layout.is_empty() {
             w::empty(ui, t, icons::WARNING, t!("The store didn't load"), t!("Connection error"));
             if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
-                self.reload_front();
+                self.reload_front(&layout.failed);
             }
             return;
         }
-        if layout.failed && self.ratings_notice(ui, t) {
+        if !layout.failed.is_empty() && self.ratings_notice(ui, t, &layout.failed) {
+            self.reset_home();
             return;
         }
         if !layout.spotlight.is_empty() {
@@ -1044,19 +1064,20 @@ impl Store {
         }
         let (ratings, hidden) = (&self.ratings, &self.hidden);
         let mut rate = |id| ratings.lock().unwrap().rate(id, hidden);
-        let mut filter = home::Filter { rate: &mut rate, owned: &self.owned, failed: false };
+        let mut filter = home::Filter { rate: &mut rate, owned: &self.owned, failed: Vec::new() };
         home::settle(self.home_layout.take(), front, picks, waited >= PICKS_WAIT, &mut filter)
     }
 
-    /// Load the front page again, retrying the games that couldn't be rated.
-    pub(crate) fn reload_front(&mut self) {
+    /// Load the front page again, retrying the `failed` games' ratings.
+    pub(crate) fn reload_front(&mut self, failed: &[AppId]) {
         self.front = None;
-        self.retry_failed_ratings();
+        self.retry_ratings(failed);
+        self.reset_home();
     }
 
-    /// Some games are hidden because their rating couldn't be fetched: say
-    /// so and offer to ask again. `true` when asked again (the page changes).
-    fn ratings_notice(&mut self, ui: &mut Ui, t: &Theme) -> bool {
+    /// The `failed` games are hidden because their rating couldn't be
+    /// fetched: say so and offer to ask again. `true` when asked again.
+    fn ratings_notice(&mut self, ui: &mut Ui, t: &Theme, failed: &[AppId]) -> bool {
         let mut retry = false;
         ui.horizontal(|ui| {
             ui.label(w::text(icons::WARNING, 14.0, t.text_dim));
@@ -1065,7 +1086,7 @@ impl Store {
         });
         ui.add_space(12.0);
         if retry {
-            self.retry_failed_ratings();
+            self.retry_ratings(failed);
         }
         retry
     }
@@ -2157,10 +2178,27 @@ mod tests {
         store.ratings.lock().unwrap().publish(&[1], None);
         store.ratings.lock().unwrap().publish(&[2, 3], Some(vec![(2, vec![hidden])]));
         assert_eq!([store.rating(1), store.rating(2), store.rating(3)], [Rating::Failed, Rating::Filtered, Rating::Show]);
-        assert!(store.ratings_failed());
-        store.retry_failed_ratings();
+        store.retry_ratings(&[1]);
         assert_eq!(store.rating(1), Rating::Unknown);
-        assert!(!store.ratings_failed());
+    }
+
+    #[test]
+    fn the_retry_notice_offers_only_what_the_current_view_hides() {
+        use super::Rating;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        store.ratings.lock().unwrap().publish(&[1, 2], None);
+        store.ratings.lock().unwrap().publish(&[3], Some(vec![]));
+        // A search showing games 1 and 3.
+        assert_eq!([store.rating(1), store.rating(3)], [Rating::Failed, Rating::Show]);
+        assert!(store.end_rating_frame());
+        assert_eq!(store.failed_shown, [1]);
+        // The cart, which rates nothing.
+        assert!(store.end_rating_frame());
+        assert!(store.failed_shown.is_empty(), "the notice followed the user to a page with nothing hidden");
+        // Retrying the search's games leaves other failures alone.
+        store.retry_ratings(&[1]);
+        assert_eq!([store.rating(1), store.rating(2)], [Rating::Unknown, Rating::Failed]);
     }
 }
 
