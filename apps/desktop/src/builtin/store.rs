@@ -374,6 +374,8 @@ impl Store {
             self.locale = (country, language.to_string());
             self.front = None;
             self.reset_home();
+            // Built again from the same picks with the new prices by `personal()`.
+            self.recs = None;
             self.details.clear();
             self.browse.clear();
             self.recent.clear();
@@ -2100,6 +2102,16 @@ mod tests {
         assert_eq!(view_arg(&View::Discovery(0)).as_deref(), Some("discovery"));
         assert_eq!(view_arg(&View::Discovery(4)).as_deref(), Some("discovery/4"));
         assert_eq!(view_arg(&View::Browse).as_deref(), Some("browse"));
+    }
+
+    #[test]
+    fn a_new_country_drops_the_personal_cards_and_their_prices() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        let cards: super::Shared<std::sync::Arc<[store::Section]>> = std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(std::sync::Arc::from(Vec::new()))));
+        store.recs = Some((Default::default(), cards));
+        assert!(store.sync_locale_to("de".into()));
+        assert!(store.recs.is_none(), "cards priced in the old currency were kept");
     }
 }
 
