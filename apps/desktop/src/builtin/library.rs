@@ -2672,9 +2672,10 @@ impl Library {
                         }
                         ui.add_space(22.0);
                         if let Some(g) = &installed {
-                            w::stat(ui, t, t!("Last played"), &g.last_played.map(ui::ago).unwrap_or_else(|| t!("Never").to_string()));
+                            let played = ctx.state.my_play_record(id, Some(g));
+                            w::stat(ui, t, t!("Last played"), &played.last_played.map(ui::ago).unwrap_or_else(|| t!("Never").to_string()));
                             ui.add_space(20.0);
-                            crate::offline_ui::playtime_stat(ui, t, ctx.state, id, g.playtime_minutes);
+                            crate::offline_ui::playtime_stat(ui, t, ctx.state, id, played.playtime_minutes);
                             ui.add_space(20.0);
                             w::stat(ui, t, t!("Size"), &ui::bytes(g.size_on_disk));
                             // Where the game's Steam features come from (see docs/steam-compatibility.md).

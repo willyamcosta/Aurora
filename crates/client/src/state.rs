@@ -7,6 +7,14 @@ use model::{
 };
 use std::collections::{BTreeMap, HashMap};
 
+/// See [`State::my_play_record`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlayRecord {
+    /// Unix seconds.
+    pub last_played: Option<u64>,
+    pub playtime_minutes: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Phase {
     #[default]
@@ -861,6 +869,20 @@ impl State {
         }
     }
 
+    /// When you last played a game and for how long. Only the official client
+    /// writes its local files, so sessions run through Aurora or the headless
+    /// host show up only in your account's record from Steam: use the newer.
+    pub fn my_play_record(&self, app_id: AppId, installed: Option<&model::InstalledGame>) -> PlayRecord {
+        let account = match self.player_games.get(&self.steam_id) {
+            Some(Ok(games)) => games.iter().find(|g| g.app_id == app_id),
+            _ => None,
+        };
+        PlayRecord {
+            last_played: installed.and_then(|g| g.last_played).max(account.and_then(|g| g.last_played)),
+            playtime_minutes: installed.and_then(|g| g.playtime_minutes).max(account.map(|g| g.playtime_minutes).filter(|m| *m > 0)),
+        }
+    }
+
     /// Connected to Steam (not offline mode, not reconnecting).
     pub fn online(&self) -> bool {
         self.link == crate::Link::Online
@@ -1300,5 +1322,57 @@ mod group_tests {
             skip_cloud: false,
         });
         assert_eq!(s.launching, None);
+    }
+}
+
+#[cfg(test)]
+mod play_record_tests {
+    use super::{PlayRecord, State};
+    use crate::Event;
+
+    fn installed(last_played: Option<u64>, playtime_minutes: Option<u64>) -> model::InstalledGame {
+        model::InstalledGame {
+            app_id: 620,
+            name: "Game".into(),
+            install_dir: Default::default(),
+            library: Default::default(),
+            size_on_disk: 0,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played,
+            playtime_minutes,
+            state: model::InstallState::Installed,
+        }
+    }
+
+    fn with_server(last_played: Option<u64>, playtime_minutes: u64) -> State {
+        let mut s = State { steam_id: 7, ..Default::default() };
+        let game = model::PlayerGame { app_id: 620, playtime_minutes, last_played, ..Default::default() };
+        s.apply(&Event::PlayerGames { steam_id: 7, result: Ok(vec![game]) });
+        s
+    }
+
+    #[test]
+    fn sessions_only_steam_knows_about_still_count() {
+        // Played through Aurora or the headless host: the official client's
+        // local files never saw it, Steam's account record did.
+        let s = with_server(Some(1_700_000_000), 95);
+        let record = s.my_play_record(620, Some(&installed(None, None)));
+        assert_eq!(record, PlayRecord { last_played: Some(1_700_000_000), playtime_minutes: Some(95) });
+    }
+
+    #[test]
+    fn the_newer_of_local_and_account_wins() {
+        let s = with_server(Some(1_700_000_000), 95);
+        let record = s.my_play_record(620, Some(&installed(Some(1_800_000_000), Some(60))));
+        assert_eq!(record, PlayRecord { last_played: Some(1_800_000_000), playtime_minutes: Some(95) });
+    }
+
+    #[test]
+    fn nothing_known_stays_unknown() {
+        let s = State { steam_id: 7, ..Default::default() };
+        assert_eq!(s.my_play_record(620, Some(&installed(None, None))), PlayRecord::default());
+        let s = with_server(None, 0);
+        assert_eq!(s.my_play_record(620, None), PlayRecord::default());
     }
 }

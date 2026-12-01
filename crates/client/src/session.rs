@@ -572,6 +572,8 @@ struct Online {
     persona_state: PersonaState,
     /// Games running while not connected: (start, in offline mode).
     unconnected_play: HashMap<AppId, (u64, bool)>,
+    /// Language of the last request for your own games, to reload them in.
+    my_games_language: Option<String>,
     /// The running download was paused because the connection dropped.
     auto_paused: bool,
     /// Automatic downloads are allowed (the "Automatic updates" setting). When
@@ -694,6 +696,7 @@ async fn online(
         probing: false,
         persona_state: PersonaState::Online,
         unconnected_play: HashMap::new(),
+        my_games_language: None,
         auto_paused: false,
         auto_downloads: true,
         cache_dirty: false,
@@ -1677,7 +1680,12 @@ async fn online(
                 Some(Command::LoadSupportTicket { id, url }) => st.support_ticket(id, url, sink),
                 Some(Command::CancelListing { listing_id }) => st.cancel_listing(listing_id, sink),
                 Some(Command::CancelBuyOrder { order_id }) => st.cancel_buy_order(order_id, sink),
-                Some(Command::LoadPlayerGames { steam_id, language }) => st.load_player_games(steam_id, language, sink),
+                Some(Command::LoadPlayerGames { steam_id, language }) => {
+                    if steam_id == st.me {
+                        st.my_games_language = Some(language.clone());
+                    }
+                    st.load_player_games(steam_id, language, sink, Duration::ZERO);
+                }
                 Some(Command::LoadAchievementProgress { app_ids }) => st.load_achievement_progress(app_ids, sink),
                 Some(Command::LoadAchievements { app_id, language }) => st.load_achievements(app_id, language, None, sink),
                 Some(Command::CheckAchievementUnlocks { app_id, language, since, seen }) => {
@@ -1918,6 +1926,7 @@ async fn online(
                     st.playing = None;
                     let _ = games_played(&conn, None);
                 }
+                st.reload_my_games_later(sink);
                 sink(Event::GameStopped { app_id });
                 if st.drm_relaunch.remove(&app_id) {
                     sink(Event::RelaunchForSteamDrm { app_id });
@@ -3146,9 +3155,25 @@ impl Online {
         });
     }
 
-    fn load_player_games(&self, steam_id: SteamId, language: String, sink: &Sink) {
+    /// Steam books a session into the account's play record once the game
+    /// stops being played; for the headless host that's when it signs out, a
+    /// few seconds after the game closes. Ask again after that, so a game's
+    /// page shows the session without restarting.
+    fn reload_my_games_later(&self, sink: &Sink) {
+        if self.link != Link::Online {
+            return;
+        }
+        if let Some(language) = self.my_games_language.clone() {
+            self.load_player_games(self.me, language, sink, Duration::from_secs(20));
+        }
+    }
+
+    fn load_player_games(&self, steam_id: SteamId, language: String, sink: &Sink, after: Duration) {
         let (conn, sink) = (self.conn.clone(), sink.clone());
         tokio::spawn(async move {
+            if !after.is_zero() {
+                tokio::time::sleep(after).await;
+            }
             let req = CPlayerGetOwnedGamesRequest {
                 steamid: Some(steam_id),
                 include_appinfo: Some(true),
