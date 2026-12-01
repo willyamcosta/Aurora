@@ -319,7 +319,8 @@ fn interpolate_shell_text(app: &SteamApp, template: &str) -> String {
         text = text.replace("{wallet}", &wallet);
     }
     if text.contains("{installed_count}") {
-        text = text.replace("{installed_count}", &app.local.games.len().to_string());
+        let installed = crate::builtin::installed_games(&app.state, &app.local);
+        text = text.replace("{installed_count}", &installed.len().to_string());
     }
     if text.contains("{total_games}") {
         let total = app

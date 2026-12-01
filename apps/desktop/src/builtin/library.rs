@@ -1318,7 +1318,7 @@ impl Library {
             if !o.is_some_and(|o| o.kind.eq_ignore_ascii_case("music")) {
                 return false;
             }
-        } else if f.kinds.is_empty() && o.is_some_and(|o| !is_game_kind(&o.kind)) {
+        } else if f.kinds.is_empty() && !e.is_game() {
             return false;
         }
         if f.count() == 0 {
@@ -3920,11 +3920,6 @@ fn home_button(ui: &mut Ui, t: &Theme, selected: bool, width: f32) -> egui::Resp
     let galley = p.layout_no_wrap(format!("{}   {}", icons::HOUSE, t!("Library home")), w::font_semibold(14.0), color);
     p.galley(rect.center() - galley.size() / 2.0, galley, color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// App types the library shows by default. Unknown types count as games.
-fn is_game_kind(kind: &str) -> bool {
-    matches!(kind, "game" | "demo" | "")
 }
 
 /// Linux: "Compatibility" in a game's Manage menu, like Steam's Properties >

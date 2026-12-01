@@ -613,7 +613,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
     };
     let mut all_games: Vec<super::LibraryEntry> = entries
         .iter()
-        .filter(|e| !hidden.contains(&e.app_id))
+        .filter(|e| e.is_game() && !hidden.contains(&e.app_id))
         .map(|e| {
             let runs = e.installed.is_some() || e.owned.is_none_or(|o| runs_here(o));
             let (acct_min, acct_last) = playtime_map.get(&e.app_id).copied().unwrap_or((0, 0));

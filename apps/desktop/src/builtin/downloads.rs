@@ -449,7 +449,8 @@ impl Downloads {
     }
 
     fn speed_card(&self, ui: &mut Ui, t: &Theme, ctx: &Ctx) {
-        let total: u64 = ctx.local.games.iter().map(|g| g.size_on_disk).sum();
+        let games = super::installed_games(ctx.state, ctx.local);
+        let total: u64 = games.iter().map(|g| g.size_on_disk).sum();
         let active: Vec<&model::DownloadStatus> = running(ctx.state).collect();
         let speed: u64 = active.iter().filter(|d| !d.paused).map(|d| d.speed).sum();
         let disk: u64 = active.iter().filter(|d| !d.paused).map(|d| d.disk_speed).sum();
@@ -460,7 +461,7 @@ impl Downloads {
                 ui.add_space(28.0);
                 w::stat(ui, t, t!("Disk"), &format!("{}/s", ui::bytes(disk)));
                 ui.add_space(28.0);
-                w::stat(ui, t, t!("Installed"), &t!("{n} games · {size}", n = ctx.local.games.len(), size = ui::bytes(total)));
+                w::stat(ui, t, t!("Installed"), &t!("{n} games · {size}", n = games.len(), size = ui::bytes(total)));
                 ui.add_space(28.0);
                 w::stat(ui, t, t!("Libraries"), &ctx.local.libraries.len().to_string());
             });
