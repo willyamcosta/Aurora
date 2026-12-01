@@ -49,6 +49,18 @@ fn main() -> eframe::Result {
     if !separate && links::forward_to_running(request, activation_token.as_deref()) {
         return Ok(());
     }
+    // Taken before the window opens so two quick launches can't both start;
+    // the loser hands its link to the winner once that one listens.
+    if !separate && !links::claim_instance() {
+        match links::wait_for_owner(request, activation_token.as_deref()) {
+            links::Contender::Forwarded => return Ok(()),
+            links::Contender::Claimed => {}
+            links::Contender::GaveUp => {
+                eprintln!("Aurora is already running but not responding; close it and try again.");
+                std::process::exit(1);
+            }
+        }
+    }
     // An update downloaded last time installs now, before the app opens.
     if !separate && updater::apply_pending_on_start() {
         return Ok(());
