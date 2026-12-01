@@ -52,17 +52,27 @@ impl Price {
     pub fn format(cents: u64, currency: &str) -> String {
         model::format_price(cents as i64, currency)
     }
+    /// Empty when the price is unknown: no text from Steam and no currency
+    /// to write the amount in (`format_price` would guess `$`).
     pub fn label(&self) -> String {
+        if let Some(text) = self.formatted_final.as_ref().filter(|s| !s.is_empty()) {
+            return text.clone();
+        }
         match self.final_ {
-            Some(0) | None => "Free".into(),
-            Some(c) => self.formatted_final.clone().unwrap_or_else(|| Self::format(c, &self.currency)),
+            Some(0) => "Free".into(),
+            Some(c) => self.in_currency(c).unwrap_or_default(),
+            None => String::new(),
         }
     }
     pub fn original_label(&self) -> Option<String> {
         if self.discount == 0 {
             return None;
         }
-        self.formatted_initial.clone().or_else(|| self.initial.map(|c| Self::format(c, &self.currency)))
+        let text = self.formatted_initial.clone().filter(|s| !s.is_empty());
+        text.or_else(|| self.in_currency(self.initial?))
+    }
+    fn in_currency(&self, cents: u64) -> Option<String> {
+        (!self.currency.is_empty()).then(|| Self::format(cents, &self.currency))
     }
 }
 
@@ -290,7 +300,8 @@ impl StoreClient {
                         currency: p.currency,
                         ..Default::default()
                     })
-                    .unwrap_or_default(),
+                    // storesearch has no is_free: it leaves `price` out for free games.
+                    .unwrap_or(Price { final_: Some(0), ..Default::default() }),
             })
             .collect())
     }

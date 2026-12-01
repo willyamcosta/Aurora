@@ -279,11 +279,13 @@ impl From<RawItem> for QueryItem {
         let parse = |s: &Option<String>| s.as_deref().and_then(|v| v.parse::<u64>().ok());
         let (final_, initial, discount) = match &bpo {
             Some(b) => (parse(&b.final_price_in_cents), parse(&b.original_price_in_cents), b.discount_pct.unwrap_or(0)),
-            None => (Some(0), None, 0),
+            None => (None, None, 0),
         };
+        let final_ = final_.or(i.is_free.filter(|f| *f).map(|_| 0));
         let reviews = i.reviews.and_then(|r| r.summary_filtered);
-        let formatted_price = bpo.as_ref().and_then(|b| b.formatted_final_price.clone());
-        let formatted_original = bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| b.formatted_original_price.clone());
+        let text = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+        let formatted_price = bpo.as_ref().and_then(|b| text(&b.formatted_final_price));
+        let formatted_original = bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| text(&b.formatted_original_price));
         QueryItem {
             app_id: i.appid,
             name: i.name,
@@ -488,27 +490,44 @@ mod package_tests {
 #[cfg(test)]
 mod tests {
     use super::{QueryItem, RawItem};
+    use serde_json::{Value, json};
 
-    fn item(purchase: serde_json::Value) -> QueryItem {
-        let raw: RawItem = serde_json::from_value(serde_json::json!({ "appid": 10, "name": "Game", "best_purchase_option": purchase })).unwrap();
+    fn item(purchase: Value, is_free: Option<bool>) -> QueryItem {
+        let raw: RawItem = serde_json::from_value(json!({ "appid": 10, "name": "Game", "best_purchase_option": purchase, "is_free": is_free })).unwrap();
         QueryItem::from(raw)
     }
 
     #[test]
     fn price_label_keeps_the_store_currency() {
-        let q = item(serde_json::json!({
-            "final_price_in_cents": "7497",
-            "original_price_in_cents": "9996",
-            "discount_pct": 25,
-            "formatted_final_price": "R$ 74,97",
-            "formatted_original_price": "R$ 99,96",
-        }));
+        let q = item(
+            json!({
+                "final_price_in_cents": "7497",
+                "original_price_in_cents": "9996",
+                "discount_pct": 25,
+                "formatted_final_price": "R$ 74,97",
+                "formatted_original_price": "R$ 99,96",
+            }),
+            None,
+        );
         assert_eq!(q.price.label(), "R$ 74,97");
         assert_eq!(q.price.original_label().as_deref(), Some("R$ 99,96"));
     }
 
     #[test]
-    fn free_items_stay_free() {
-        assert_eq!(item(serde_json::Value::Null).price.label(), "Free");
+    fn amount_without_text_or_currency_is_unknown() {
+        let q = item(json!({ "final_price_in_cents": "7497", "original_price_in_cents": "9996", "discount_pct": 25, "formatted_final_price": "" }), None);
+        assert_eq!(q.price.label(), "");
+        assert_eq!(q.price.original_label(), None);
+    }
+
+    #[test]
+    fn text_without_amount_is_not_free() {
+        assert_eq!(item(json!({ "formatted_final_price": "R$ 74,97" }), None).price.label(), "R$ 74,97");
+    }
+
+    #[test]
+    fn no_purchase_option_is_unknown_unless_steam_says_free() {
+        assert_eq!(item(Value::Null, None).price.label(), "");
+        assert_eq!(item(Value::Null, Some(true)).price.label(), "Free");
     }
 }
