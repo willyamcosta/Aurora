@@ -712,11 +712,31 @@ mod sdl_dyn {
             let name = sdl.joystick_name_for_id.map(|f| cstr_lossy(unsafe { f(id) })).unwrap_or_default();
             let vid = sdl.joystick_vendor_for_id.map_or(0, |f| unsafe { f(id) });
             let pid = sdl.joystick_product_for_id.map_or(0, |f| unsafe { f(id) });
+            if is_hid_side_interface(&name) {
+                tracing::debug!("controllers: ignoring \"{name}\" (VID:PID {vid:04x}:{pid:04x}), not a controller");
+                continue;
+            }
             tracing::warn!(
                 "controllers: unmapped joystick \"{name}\" (VID:PID {vid:04x}:{pid:04x}, id={id}) — add an SDL mapping to {}",
                 crate::store::config_dir().join("gamecontrollerdb.txt").display()
             );
         }
+    }
+
+    /// Linux names each extra HID interface of a device after its usage
+    /// (`hidinput_allocate` in drivers/hid/hid-input.c). Keyboards with media
+    /// keys expose a "System Control" interface that udev tags as a joystick,
+    /// so SDL lists it, but none of these control interfaces is a controller.
+    /// SDL drops an "Unknown " vendor prefix, so the bare name counts too.
+    #[cfg(target_os = "linux")]
+    pub fn is_hid_side_interface(name: &str) -> bool {
+        const USAGES: [&str; 4] = ["System Control", "Consumer Control", "Wireless Radio Control", "System Multi Axis"];
+        USAGES.iter().any(|u| name.strip_suffix(u).is_some_and(|rest| rest.is_empty() || rest.ends_with(' ')))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn is_hid_side_interface(_name: &str) -> bool {
+        false
     }
 
     pub fn sdl() -> Option<&'static Sdl> {
@@ -2634,6 +2654,17 @@ mod platform {
 mod tests {
     use super::*;
     use shm::FAMILY_ALL;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyboard_control_interfaces_are_not_controllers() {
+        for name in ["Example Board System Control", "Example Board Consumer Control", "System Control"] {
+            assert!(sdl_dyn::is_hid_side_interface(name), "{name}");
+        }
+        for name in ["Example Gamepad", "Example Arcade Mouse", "Example Keyboard", "Wireless Controller", "ExampleSystem Control"] {
+            assert!(!sdl_dyn::is_hid_side_interface(name), "{name}");
+        }
+    }
 
     #[test]
     fn touchpad_pulse_routes_each_strength_to_requested_motors() {
