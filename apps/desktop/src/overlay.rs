@@ -76,8 +76,8 @@ struct ForegroundProbe {
     in_game: bool,
     game_window: Option<isize>,
     hypr_window: Option<(String, i64, String)>,
-    /// Aurora's own overlay window has focus: it sits on top of the game.
-    own_overlay: bool,
+    /// Aurora's own overlay window (its address) has focus: it sits on top of the game.
+    own_overlay: Option<String>,
 }
 
 impl ForegroundProbe {
@@ -85,7 +85,7 @@ impl ForegroundProbe {
     /// focus as it appeared; counting that as "game left" closed it again and
     /// the two flipped every check (a blinking overlay).
     fn game_front(&self, was_front: bool, foreground: isize) -> bool {
-        if self.own_overlay {
+        if self.own_overlay.is_some() {
             return was_front;
         }
         self.in_game && self.game_window.map_or(true, |window| window == foreground)
@@ -161,6 +161,9 @@ pub struct Overlay {
     /// Shared Hyprland open/restore state between the UI thread and placement task.
     #[cfg(target_os = "linux")]
     hypr_state: Arc<std::sync::Mutex<HyprOverlayState>>,
+    /// Bumped when the overlay opens or the game changes, to cancel a pending
+    /// hand-back of focus to the game.
+    refocus_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Data asked for this session.
     asked: bool,
     /// What the Community window shows (with its own back history).
@@ -253,6 +256,7 @@ impl Overlay {
             hypr_placed: false,
             #[cfg(target_os = "linux")]
             hypr_state: Arc::new(std::sync::Mutex::new(HyprOverlayState::default())),
+            refocus_generation: Arc::default(),
             asked: false,
             community: Default::default(),
             achievements: Default::default(),
@@ -292,6 +296,7 @@ impl Overlay {
         self.flush_notes();
         let same_app = self.game.is_some_and(|(id, _)| id == app_id);
         self.game = Some((app_id, Instant::now()));
+        self.refocus_generation.fetch_add(1, Ordering::Relaxed);
         self.achievement_notifications.start(app_id);
         self.asked = false;
         self.enabled = enabled;
@@ -320,9 +325,15 @@ impl Overlay {
     }
 
     #[cfg(target_os = "linux")]
-    fn refocus_game(&self, rt: &tokio::runtime::Runtime) {
+    fn refocus_game(&self, rt: &tokio::runtime::Runtime, overlay_addr: String) {
         let Some(addr) = self.game_hypr_addr.clone() else { return };
+        let generation = self.refocus_generation.clone();
+        let expected = generation.load(Ordering::Relaxed);
         rt.spawn_blocking(move || {
+            let active = crate::hyprland::active_window();
+            if !focus_restore_wanted(expected, generation.load(Ordering::Relaxed), active.as_ref(), &overlay_addr) {
+                return;
+            }
             if let Err(err) = crate::hyprland::focus_game_keeping_overlay_top(&addr, None) {
                 tracing::warn!("Hyprland focus restore failed: {err}");
             }
@@ -339,9 +350,9 @@ impl Overlay {
                     Ok(probe) => {
                         self.game_front = probe.game_front(self.game_front, foreground_window());
                         #[cfg(target_os = "linux")]
-                        if probe.own_overlay && !self.open && self.game_front {
+                        if let Some(overlay_addr) = probe.own_overlay.clone().filter(|_| !self.open && self.game_front) {
                             // The click-through pinned panels took the keyboard as they appeared.
-                            self.refocus_game(rt);
+                            self.refocus_game(rt, overlay_addr);
                         }
                         if let Some((addr, ws_id, ws_name)) = probe.hypr_window {
                             self.game_hypr_addr = Some(addr);
@@ -423,6 +434,7 @@ impl Overlay {
         self.achievement_notifications = Default::default();
         self.achievement_window_visible = false;
         self.game = None;
+        self.refocus_generation.fetch_add(1, Ordering::Relaxed);
         self.pressed.store(false, Ordering::Relaxed);
         self.foreground_check = None;
         self.game_hypr_addr = None;
@@ -480,6 +492,7 @@ impl Overlay {
             self.close();
         } else {
             self.open = true;
+            self.refocus_generation.fetch_add(1, Ordering::Relaxed);
             self.suspended = false;
             self.focused = false;
             self.had_focus = false;
@@ -855,18 +868,18 @@ fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
         in_game: foreground_is_in(dir),
         game_window: None,
         hypr_window: None,
-        own_overlay: false,
+        own_overlay: None,
     }
 }
 #[cfg(target_os = "linux")]
 fn hypr_probe(aw: crate::hyprland::ActiveWindow, our_pid: u32, dir: &std::path::Path) -> ForegroundProbe {
-    let own_overlay = aw.pid == our_pid && aw.title == overlay_title();
+    let own_overlay = (aw.pid == our_pid && aw.title == overlay_title()).then(|| aw.address.clone());
     if aw.pid != our_pid && process_in(aw.pid, dir) {
         return ForegroundProbe {
             in_game: true,
             game_window: None,
             hypr_window: Some((aw.address, aw.workspace_id, aw.workspace_name)),
-            own_overlay: false,
+            own_overlay: None,
         };
     }
     ForegroundProbe {
@@ -876,6 +889,13 @@ fn hypr_probe(aw: crate::hyprland::ActiveWindow, our_pid: u32, dir: &std::path::
         own_overlay,
     }
 }
+/// Hand focus back to the game only if nothing changed since the check that
+/// asked for it: the same pinned overlay still has focus, the overlay wasn't
+/// opened and the game didn't change. Otherwise the user moved on.
+#[cfg(target_os = "linux")]
+fn focus_restore_wanted(expected: u64, current: u64, active: Option<&crate::hyprland::ActiveWindow>, overlay_addr: &str) -> bool {
+    expected == current && active.is_some_and(|aw| aw.address == overlay_addr)
+}
 #[cfg(not(target_os = "linux"))]
 fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
     let window = foreground_window();
@@ -884,7 +904,7 @@ fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
         in_game: game_window.is_some(),
         game_window,
         hypr_window: None,
-        own_overlay: false,
+        own_overlay: None,
     }
 }
 
@@ -1016,7 +1036,7 @@ mod linux_tests {
 
     fn active(pid: u32, title: &str) -> crate::hyprland::ActiveWindow {
         crate::hyprland::ActiveWindow {
-            address: "0x1".into(),
+            address: format!("0x{pid:x}"),
             pid,
             title: title.into(),
             class: String::new(),
@@ -1036,6 +1056,19 @@ mod linux_tests {
         let probe = super::hypr_probe(active(me, &super::overlay_title()), me, dir);
         assert!(probe.game_front(true, 0));
         assert!(!probe.game_front(false, 0));
+    }
+
+    #[test]
+    fn focus_goes_back_to_the_game_only_while_the_pinned_overlay_still_has_it() {
+        let me = std::process::id();
+        let overlay = active(me, &super::overlay_title());
+        let other = active(me + 1, "Browser");
+        assert!(super::focus_restore_wanted(3, 3, Some(&overlay), &overlay.address));
+        // The user switched to another app before the restore ran.
+        assert!(!super::focus_restore_wanted(3, 3, Some(&other), &overlay.address));
+        assert!(!super::focus_restore_wanted(3, 3, None, &overlay.address));
+        // The overlay opened, or the game changed, meanwhile.
+        assert!(!super::focus_restore_wanted(3, 4, Some(&overlay), &overlay.address));
     }
 
     #[test]
