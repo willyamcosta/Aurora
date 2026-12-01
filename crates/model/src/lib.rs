@@ -1262,6 +1262,9 @@ impl Default for ReviewFilter {
 /// The store's picks for you, from Steam's personal sources.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoreRecommendations {
+    /// The country they were asked for with (the discovery queues depend on it).
+    #[serde(default)]
+    pub country: String,
     /// Discovery queues by shelf id ("ml", "on_sale", "free", "coming_soon").
     pub queues: Vec<(String, Vec<AppId>)>,
     /// Games your friends play a lot lately: (game, how many friends).

@@ -553,6 +553,8 @@ struct Online {
     drm_relaunch: std::collections::HashSet<AppId>,
     /// Two-letter country of this connection.
     country: String,
+    /// Counts store picks requests, so an answer to an older one is dropped.
+    recs_request: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The wallet's Steam currency code, once known (prices and cart country).
     wallet_currency: Option<i32>,
     /// Auth session tickets for games with our steamclient.
@@ -685,6 +687,7 @@ async fn online(
         official: HashMap::new(),
         drm_relaunch: Default::default(),
         country: String::new(),
+        recs_request: std::sync::Arc::default(),
         wallet_currency: None,
         auth: crate::ipc::Auth::new(info.public_ip),
         link: if offline_start { Link::Offline } else { Link::Online },
@@ -1529,10 +1532,14 @@ async fn online(
                         sink(Event::MyReview { app_id, result: Ok(None) });
                     }
                 }),
-                Some(Command::LoadStoreRecommendations { language }) => {
-                    let (conn, sink) = (conn.clone(), sink.clone());
+                Some(Command::LoadStoreRecommendations { language, country }) => {
+                    let (conn, sink, latest) = (conn.clone(), sink.clone(), st.recs_request.clone());
+                    let request = latest.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     tokio::spawn(async move {
-                        sink(Event::StoreRecommendations(crate::store_recs::load(&conn, &language).await));
+                        let recs = crate::store_recs::load(&conn, &language, &country).await;
+                        if latest.load(std::sync::atomic::Ordering::Relaxed) == request {
+                            sink(Event::StoreRecommendations(recs));
+                        }
                     });
                 }
                 Some(Command::SendTradeOffer { partner, token, message, give, take }) => st.with_web(sink, move |web, sink| async move {

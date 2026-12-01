@@ -59,8 +59,9 @@ enum View {
 pub struct Store {
     /// A game's reviews (read, or write your own).
     reviews: Option<super::reviews::ReviewWindow>,
-    /// The personal picks were asked for (once per sign-in).
-    recs_asked: bool,
+    /// The country the personal picks were last asked for with; Steam's
+    /// discovery queues depend on it, so a new country asks again.
+    recs_country: Option<String>,
     /// Personal shelves built from the picks: (picks they came from, shelves).
     recs: Option<(model::StoreRecommendations, Shared<Arc<[Section]>>)>,
     /// A view opened inside the store, to record in Back/Forward history.
@@ -158,7 +159,7 @@ impl Store {
     pub fn new(rt: tokio::runtime::Handle, egui: egui::Context) -> Self {
         Self {
             reviews: None,
-            recs_asked: false,
+            recs_country: None,
             recs: None,
             rt,
             egui,
@@ -615,7 +616,7 @@ impl Extension for Store {
         }
         if let client::Event::LoggedIn { .. } = event {
             // A new account: its own picks and discovery queue.
-            self.recs_asked = false;
+            self.recs_country = None;
             self.recs = None;
             self.discovery = None;
             self.discovery_wait = false;
@@ -1007,11 +1008,13 @@ impl Store {
     /// Ask for the personal picks once signed in, and turn them into
     /// shelves of store cards when they arrive.
     fn personal(&mut self, ctx: &mut Ctx) {
-        if !self.recs_asked && ctx.state.online() {
-            self.recs_asked = true;
-            ctx.send(client::Command::LoadStoreRecommendations { language: i18n::language().steam_name().to_string() });
+        if let Some(country) = picks_to_ask(self.recs_country.as_deref(), ctx.state.online(), &ctx.state.country) {
+            self.recs_country = Some(country.clone());
+            // Shelves for another country are no longer the ones to show.
+            self.recs = None;
+            ctx.send(client::Command::LoadStoreRecommendations { language: i18n::language().steam_name().to_string(), country });
         }
-        let Some(recs) = ctx.state.store_recs.clone() else { return };
+        let Some(recs) = picks_for(ctx.state.store_recs.as_ref(), self.recs_country.as_deref()).cloned() else { return };
         if self.recs.as_ref().is_some_and(|(r, _)| *r == recs) {
             return;
         }
@@ -2043,9 +2046,39 @@ pub(super) fn query_card(q: store::query::QueryItem) -> Item {
     Item { app_id: q.app_id, name: q.name, header: q.header, large: q.capsule, price: q.price, windows: q.platforms.0 }
 }
 
+/// The country to ask for personal picks with, when they should be asked
+/// (again): once signed in, and whenever Steam reports another country.
+fn picks_to_ask(asked: Option<&str>, online: bool, country: &str) -> Option<String> {
+    (online && asked != Some(country)).then(|| country.to_string())
+}
+
+/// The picks that answer the last request; an answer for another country
+/// (an older request, or the last account's) is not shown.
+fn picks_for<'a>(recs: Option<&'a model::StoreRecommendations>, asked: Option<&str>) -> Option<&'a model::StoreRecommendations> {
+    recs.filter(|r| Some(r.country.as_str()) == asked)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{View, view_arg};
+    use super::{View, picks_for, picks_to_ask, view_arg};
+
+    #[test]
+    fn asks_for_picks_again_when_the_country_changes() {
+        assert_eq!(picks_to_ask(None, false, "SE"), None);
+        assert_eq!(picks_to_ask(None, true, ""), Some(String::new()));
+        assert_eq!(picks_to_ask(Some(""), true, "SE"), Some("SE".into()));
+        assert_eq!(picks_to_ask(Some("SE"), true, "SE"), None);
+        assert_eq!(picks_to_ask(Some("SE"), true, "US"), Some("US".into()));
+    }
+
+    #[test]
+    fn shows_only_the_picks_for_the_country_asked_last() {
+        let se = model::StoreRecommendations { country: "SE".into(), ..Default::default() };
+        assert!(picks_for(Some(&se), Some("SE")).is_some());
+        assert!(picks_for(Some(&se), Some("US")).is_none());
+        assert!(picks_for(Some(&se), None).is_none());
+        assert!(picks_for(None, Some("SE")).is_none());
+    }
 
     #[test]
     fn encodes_discovery_routes() {

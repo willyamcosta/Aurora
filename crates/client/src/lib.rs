@@ -277,7 +277,7 @@ pub enum Command {
     PostReview { app_id: AppId, text: String, recommended: bool, public: bool, allow_comments: bool, language: String },
     DeleteReview { app_id: AppId },
     /// The store's personal picks (discovery queues, friends, tags).
-    LoadStoreRecommendations { language: String },
+    LoadStoreRecommendations { language: String, country: String },
     /// The groups a profile belongs to.
     LoadGroups { steam_id: SteamId },
     /// A game's trading-card collection on a profile (`foil`: the foil set).
@@ -495,7 +495,7 @@ impl std::fmt::Debug for Command {
             Command::LoadMyReview { app_id } => f.debug_struct("LoadMyReview").field("app_id", app_id).finish(),
             Command::PostReview { app_id, text, recommended, public, allow_comments, language } => f.debug_struct("PostReview").field("app_id", app_id).field("text", text).field("recommended", recommended).field("public", public).field("allow_comments", allow_comments).field("language", language).finish(),
             Command::DeleteReview { app_id } => f.debug_struct("DeleteReview").field("app_id", app_id).finish(),
-            Command::LoadStoreRecommendations { language } => f.debug_struct("LoadStoreRecommendations").field("language", language).finish(),
+            Command::LoadStoreRecommendations { language, country } => f.debug_struct("LoadStoreRecommendations").field("language", language).field("country", country).finish(),
             Command::LoadGroups { steam_id } => f.debug_struct("LoadGroups").field("steam_id", steam_id).finish(),
             Command::LoadCardSet { steam_id, app_id, foil } => f.debug_struct("LoadCardSet").field("steam_id", steam_id).field("app_id", app_id).field("foil", foil).finish(),
             Command::LoadNotifications => f.write_str("LoadNotifications"),
