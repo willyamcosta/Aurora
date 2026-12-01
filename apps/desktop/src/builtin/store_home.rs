@@ -2,6 +2,7 @@
 //! in and then kept: data that arrives later never moves a card that was
 //! already shown, so a click lands on the game that was under the pointer.
 
+use super::ratings::Rating;
 use model::AppId;
 use std::collections::HashSet;
 use store::{Item, Section};
@@ -24,6 +25,8 @@ pub(super) struct HomeLayout {
     pub shelves: Vec<Section>,
     /// The personal shelves are in (they're added once, when they arrive).
     picks_in: bool,
+    /// Some of its games were left out because their rating couldn't be fetched.
+    pub failed: bool,
 }
 
 impl HomeLayout {
@@ -35,10 +38,10 @@ impl HomeLayout {
 
 /// What the front page knows about each game.
 pub(super) struct Filter<'a> {
-    /// `Some(true)` = fine to show, `Some(false)` = hidden by the content
-    /// filter, `None` = not known yet.
-    pub safe: &'a mut dyn FnMut(AppId) -> Option<bool>,
+    pub rate: &'a mut dyn FnMut(AppId) -> Rating,
     pub owned: &'a HashSet<AppId>,
+    /// Set when a game is left out because its rating couldn't be fetched.
+    pub failed: bool,
 }
 
 /// The layout to show this frame. `None` = not ready yet (show a placeholder).
@@ -56,6 +59,7 @@ pub(super) fn settle(shown: Option<HomeLayout>, front: &(Vec<Item>, Vec<Section>
             personal.retain(|s| !present.contains(&s.id));
             layout.shelves.extend(personal);
             layout.picks_in = true;
+            layout.failed |= filter.failed;
         }
         return Some(layout);
     }
@@ -71,7 +75,7 @@ pub(super) fn settle(shown: Option<HomeLayout>, front: &(Vec<Item>, Vec<Section>
         return None;
     }
     let (spotlight, sections) = featured?;
-    Some(compose(personal, spotlight, sections))
+    Some(HomeLayout { failed: filter.failed, ..compose(personal, spotlight, sections) })
 }
 
 /// Personal shelves without owned or filtered games; short ones are dropped.
@@ -101,10 +105,11 @@ fn featured(front: &(Vec<Item>, Vec<Section>), filter: &mut Filter) -> Option<(V
 fn keep(items: &[Item], filter: &mut Filter, known: &mut bool, drop_owned: bool) -> Vec<Item> {
     let mut out = Vec::new();
     for i in items {
-        match (filter.safe)(i.app_id) {
-            None => *known = false,
-            Some(true) if !(drop_owned && filter.owned.contains(&i.app_id)) => out.push(i.clone()),
-            Some(_) => {}
+        match (filter.rate)(i.app_id) {
+            Rating::Unknown => *known = false,
+            Rating::Show if !(drop_owned && filter.owned.contains(&i.app_id)) => out.push(i.clone()),
+            Rating::Show | Rating::Filtered => {}
+            Rating::Failed => filter.failed = true,
         }
     }
     out
@@ -118,7 +123,7 @@ fn compose(personal: Option<Vec<Section>>, spotlight: Vec<Item>, sections: Vec<S
         Some(first) => (Some(first.title), first.items.into_iter().take(10).collect()),
         None => (None, spotlight),
     };
-    HomeLayout { spotlight_title, spotlight, shelves: personal.chain(sections).collect(), picks_in }
+    HomeLayout { spotlight_title, spotlight, shelves: personal.chain(sections).collect(), picks_in, failed: false }
 }
 
 #[cfg(test)]
@@ -149,13 +154,18 @@ mod tests {
         l.shelves.iter().map(|s| s.id.as_str()).collect()
     }
 
-    fn run(shown: Option<HomeLayout>, picks: Picks, waited_out: bool, owned: &HashSet<AppId>, rated: &dyn Fn(AppId) -> Option<bool>) -> Option<HomeLayout> {
-        let mut safe = |id| rated(id);
-        settle(shown, &front(), picks, waited_out, &mut Filter { safe: &mut safe, owned })
+    fn run(shown: Option<HomeLayout>, picks: Picks, waited_out: bool, owned: &HashSet<AppId>, rated: &dyn Fn(AppId) -> Rating) -> Option<HomeLayout> {
+        let mut rate = |id| rated(id);
+        settle(shown, &front(), picks, waited_out, &mut Filter { rate: &mut rate, owned, failed: false })
     }
 
-    fn all_safe(_: AppId) -> Option<bool> {
-        Some(true)
+    fn all_safe(_: AppId) -> Rating {
+        Rating::Show
+    }
+
+    /// Shown, except for `id`, which is rated `rating`.
+    fn all_but(id: AppId, rating: Rating) -> impl Fn(AppId) -> Rating {
+        move |i| if i == id { rating } else { Rating::Show }
     }
 
     #[test]
@@ -193,8 +203,8 @@ mod tests {
     #[test]
     fn waits_for_every_rating_then_leaves_out_filtered_games() {
         let owned = HashSet::new();
-        assert!(run(None, Picks::Unavailable, false, &owned, &|id| (id != 21).then_some(true)).is_none());
-        let l = run(None, Picks::Unavailable, false, &owned, &|id| Some(id != 21)).unwrap();
+        assert!(run(None, Picks::Unavailable, false, &owned, &all_but(21, Rating::Unknown)).is_none());
+        let l = run(None, Picks::Unavailable, false, &owned, &all_but(21, Rating::Filtered)).unwrap();
         assert_eq!(ids(&l.shelves[1].items), [20, 22]);
     }
 
@@ -202,7 +212,7 @@ mod tests {
     fn unrated_picks_dont_hold_back_the_featured_rows_after_the_wait() {
         let owned = HashSet::new();
         let picks = picks();
-        let featured_rated = |id: AppId| (id < 30).then_some(true);
+        let featured_rated = |id: AppId| if id < 30 { Rating::Show } else { Rating::Unknown };
         let shown = run(None, Picks::Ready(&picks), true, &owned, &featured_rated).expect("featured page");
         assert_eq!(ids(&shown.spotlight), [1, 2, 3]);
         let after = run(Some(shown), Picks::Ready(&picks), true, &owned, &all_safe).unwrap();
@@ -216,9 +226,9 @@ mod tests {
             let asked = std::cell::RefCell::new(Vec::new());
             let mut rate = |id| {
                 asked.borrow_mut().push(id);
-                None
+                Rating::Unknown
             };
-            assert!(settle(None, &front(), p, false, &mut Filter { safe: &mut rate, owned: &HashSet::new() }).is_none());
+            assert!(settle(None, &front(), p, false, &mut Filter { rate: &mut rate, owned: &HashSet::new(), failed: false }).is_none());
             let asked = asked.into_inner();
             assert_eq!(asked.iter().take(9).copied().collect::<Vec<_>>(), [1, 2, 3, 10, 11, 12, 20, 21, 22]);
         }
@@ -226,8 +236,18 @@ mod tests {
 
     #[test]
     fn a_page_with_every_game_hidden_is_empty() {
-        let l = run(None, Picks::Unavailable, false, &HashSet::new(), &|_| Some(false)).unwrap();
+        let l = run(None, Picks::Unavailable, false, &HashSet::new(), &|_| Rating::Filtered).unwrap();
         assert!(l.is_empty());
         assert!(!run(None, Picks::Unavailable, false, &HashSet::new(), &all_safe).unwrap().is_empty());
+    }
+
+    #[test]
+    fn games_that_couldnt_be_rated_are_told_apart_from_filtered_ones() {
+        let owned = HashSet::new();
+        let filtered = run(None, Picks::Unavailable, false, &owned, &|_| Rating::Filtered).unwrap();
+        assert!(filtered.is_empty() && !filtered.failed, "a page the filter emptied looks like a failure");
+        let some_failed = run(None, Picks::Unavailable, false, &owned, &all_but(21, Rating::Failed)).unwrap();
+        assert!(!some_failed.is_empty() && some_failed.failed, "a failed rating went unnoticed");
+        assert_eq!(ids(&some_failed.shelves[1].items), [20, 22]);
     }
 }

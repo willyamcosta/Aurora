@@ -19,6 +19,29 @@ pub(super) struct Retry {
 
 pub(super) const RATINGS_RETRY: Retry = Retry { attempts: 3, timeout: Duration::from_secs(10), backoff: Duration::from_secs(1) };
 
+/// What the content filter says about a game.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Rating {
+    /// Not fetched yet.
+    Unknown,
+    Show,
+    /// Hidden by the user's content settings.
+    Filtered,
+    /// Its rating couldn't be fetched, so it isn't shown either.
+    Failed,
+}
+
+impl Rating {
+    /// For views that only show or hide: `None` = not known yet.
+    pub fn shown(self) -> Option<bool> {
+        match self {
+            Rating::Unknown => None,
+            Rating::Show => Some(true),
+            Rating::Filtered | Rating::Failed => Some(false),
+        }
+    }
+}
+
 /// Games in one ratings request.
 const BATCH: usize = 100;
 

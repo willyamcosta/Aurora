@@ -30,6 +30,7 @@ mod points;
 mod home;
 #[path = "store_ratings.rs"]
 mod ratings;
+pub(crate) use ratings::Rating;
 
 enum Load<T> {
     Loading,
@@ -389,7 +390,22 @@ impl Store {
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
     /// user's content preferences, `None` = not known yet (show a placeholder).
     fn safe(&mut self, id: AppId) -> Option<bool> {
+        self.rating(id).shown()
+    }
+
+    fn rating(&mut self, id: AppId) -> ratings::Rating {
         content_rating(&self.ratings, &self.hidden, &self.rating_queue, id)
+    }
+
+    /// Some game's rating couldn't be fetched (it's hidden until a retry).
+    fn ratings_failed(&self) -> bool {
+        self.ratings.lock().unwrap().values().any(Option::is_none)
+    }
+
+    /// Ask again for the ratings that couldn't be fetched.
+    pub(crate) fn retry_failed_ratings(&mut self) {
+        self.ratings.lock().unwrap().retain(|_, r| r.is_some());
+        self.reset_home();
     }
 
     /// Fetch content descriptors for everything that asked this frame.
@@ -578,10 +594,13 @@ impl Store {
         if self.allowed.contains(&id) || self.hidden.is_empty() {
             return Some(Ok(true));
         }
-        let classified = self.safe(id);
+        let rating = self.rating(id);
         self.flush_ratings();
-        if let Some(classified) = classified {
-            return Some(Ok(classified));
+        match rating {
+            ratings::Rating::Show => return Some(Ok(true)),
+            ratings::Rating::Filtered => return Some(Ok(false)),
+            // Not rated (yet): the store page's own descriptors decide.
+            ratings::Rating::Unknown | ratings::Rating::Failed => {}
         }
         self.details_result(id).map(|result| result.map(|details| {
             !details.content_descriptors.iter().any(|descriptor| self.hidden.contains(descriptor))
@@ -599,10 +618,10 @@ impl Store {
         self.details(id)
     }
 
-    /// [`Store::safe`] for every game shown together, asked for in one go
-    /// (in this order) so none waits behind a request for another.
-    pub(crate) fn shown_all(&mut self, ids: &[AppId]) -> HashMap<AppId, Option<bool>> {
-        let shown = ids.iter().map(|id| (*id, self.safe(*id))).collect();
+    /// The rating of every game shown together, asked for in one go (in
+    /// this order) so none waits behind a request for another.
+    pub(crate) fn ratings_of(&mut self, ids: &[AppId]) -> HashMap<AppId, ratings::Rating> {
+        let shown = ids.iter().map(|id| (*id, self.rating(*id))).collect();
         self.flush_ratings();
         shown
     }
@@ -768,6 +787,9 @@ impl Extension for Store {
                 view => {
                     ui.add_space(8.0);
                     w::centered(ui, 1200.0, 28.0, |ui| {
+                        if view != View::Home && self.ratings_failed() {
+                            self.ratings_notice(ui, &t);
+                        }
                         match view {
                             View::Home => self.home(ui, &t),
                             View::Section(id) => self.section(ui, &t, &id),
@@ -865,14 +887,15 @@ fn view_key(v: &View) -> String {
 }
 
 /// [`Store::safe`] on separate fields, so it can run while others are borrowed.
-fn content_rating(ratings: &Mutex<HashMap<AppId, Option<Vec<u32>>>>, hidden: &std::collections::BTreeSet<u32>, queue: &Mutex<ratings::RatingQueue>, id: AppId) -> Option<bool> {
+fn content_rating(ratings: &Mutex<HashMap<AppId, Option<Vec<u32>>>>, hidden: &std::collections::BTreeSet<u32>, queue: &Mutex<ratings::RatingQueue>, id: AppId) -> ratings::Rating {
     match ratings.lock().unwrap().get(&id) {
-        Some(Some(ids)) => return Some(!ids.iter().any(|d| hidden.contains(d))),
-        Some(None) => return Some(false),
+        Some(Some(ids)) if ids.iter().any(|d| hidden.contains(d)) => return ratings::Rating::Filtered,
+        Some(Some(_)) => return ratings::Rating::Show,
+        Some(None) => return ratings::Rating::Failed,
         None => {}
     }
     queue.lock().unwrap().ask(id);
-    None
+    ratings::Rating::Unknown
 }
 
 /// How long the front page waits for the personal shelves before showing
@@ -997,11 +1020,18 @@ impl Store {
             w::skeleton(ui, t, r, t.corner());
             return;
         };
+        if layout.is_empty() && !layout.failed {
+            w::empty(ui, t, icons::SLIDERS, t!("Nothing to show with this filter."), "");
+            return;
+        }
         if layout.is_empty() {
             w::empty(ui, t, icons::WARNING, t!("The store didn't load"), t!("Connection error"));
             if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
                 self.reload_front();
             }
+            return;
+        }
+        if layout.failed && self.ratings_notice(ui, t) {
             return;
         }
         if !layout.spotlight.is_empty() {
@@ -1036,16 +1066,31 @@ impl Store {
             self.egui.request_repaint_after(PICKS_WAIT.saturating_sub(waited));
         }
         let (ratings, hidden, queue) = (&self.ratings, &self.hidden, &self.rating_queue);
-        let mut safe = |id| content_rating(ratings, hidden, queue, id);
-        let mut filter = home::Filter { safe: &mut safe, owned: &self.owned };
+        let mut rate = |id| content_rating(ratings, hidden, queue, id);
+        let mut filter = home::Filter { rate: &mut rate, owned: &self.owned, failed: false };
         home::settle(self.home_layout.take(), front, picks, waited >= PICKS_WAIT, &mut filter)
     }
 
     /// Load the front page again, retrying the games that couldn't be rated.
     pub(crate) fn reload_front(&mut self) {
         self.front = None;
-        self.ratings.lock().unwrap().retain(|_, r| r.is_some());
-        self.reset_home();
+        self.retry_failed_ratings();
+    }
+
+    /// Some games are hidden because their rating couldn't be fetched: say
+    /// so and offer to ask again. `true` when asked again (the page changes).
+    fn ratings_notice(&mut self, ui: &mut Ui, t: &Theme) -> bool {
+        let mut retry = false;
+        ui.horizontal(|ui| {
+            ui.label(w::text(icons::WARNING, 14.0, t.text_dim));
+            ui.label(w::text(t!("Some games are hidden because their content rating couldn't be loaded."), 13.0, t.text_dim));
+            retry = w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Ghost, w::Size::Sm).clicked();
+        });
+        ui.add_space(12.0);
+        if retry {
+            self.retry_failed_ratings();
+        }
+        retry
     }
 
     /// Lay the front page out again from fresh data.
@@ -2119,11 +2164,25 @@ mod tests {
         // Never driven: the ratings requests stay in flight, like a stalled service.
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
-        let shown = store.shown_all(&[1, 2, 3]);
-        assert!(shown.values().all(Option::is_none));
-        assert!(store.shown_all(&[4]).values().all(Option::is_none));
+        let unknown = |r: &super::Rating| *r == super::Rating::Unknown;
+        assert!(store.ratings_of(&[1, 2, 3]).values().all(unknown));
+        assert!(store.ratings_of(&[4]).values().all(unknown));
         let queue = store.rating_queue.lock().unwrap();
         assert!((1..=4).all(|id| queue.in_flight(id)), "a game waited behind another game's request");
+    }
+
+    #[test]
+    fn a_game_that_couldnt_be_rated_is_not_taken_for_a_filtered_one() {
+        use super::Rating;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        let hidden = *store.hidden.iter().next().unwrap();
+        store.ratings.lock().unwrap().extend([(1, None), (2, Some(vec![hidden])), (3, Some(Vec::new()))]);
+        assert_eq!([store.rating(1), store.rating(2), store.rating(3)], [Rating::Failed, Rating::Filtered, Rating::Show]);
+        assert!(store.ratings_failed());
+        store.retry_failed_ratings();
+        assert_eq!(store.rating(1), Rating::Unknown);
+        assert!(!store.ratings_failed());
     }
 }
 
