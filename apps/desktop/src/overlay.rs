@@ -516,11 +516,8 @@ impl Overlay {
                 false
             }
             Some(false) => {
-                if self.away {
-                    return false;
-                }
                 let game_ws = self.game_hypr_ws.as_ref().map(|(id, _)| *id);
-                match focus_loss(foreground_window(), self.game_window, self.had_focus, || focus_left_workspace(game_ws)) {
+                match focus_loss(foreground_window(), self.game_window, self.had_focus, self.away, || focus_place(game_ws)) {
                     FocusLoss::Ignore => return false,
                     FocusLoss::StayOpen => {
                         self.away = true;
@@ -618,9 +615,20 @@ enum FocusLoss {
     Suspend,
 }
 
-/// `left_workspace` says, on Hyprland only, whether focus went off the game's
-/// workspace (another monitor, or another workspace on the game's monitor).
-fn focus_loss(foreground: isize, game_window: isize, had_focus: bool, left_workspace: impl FnOnce() -> Option<bool>) -> FocusLoss {
+/// Where keyboard focus is, seen from the game's Hyprland workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusPlace {
+    /// Not Hyprland, or the game's workspace isn't known.
+    NoWorkspaceInfo,
+    /// Hyprland didn't answer (or answered something unreadable).
+    QueryFailed,
+    /// Another monitor, or another workspace on the game's monitor.
+    OffGameWorkspace,
+    OnGameWorkspace,
+}
+
+/// `away`: the overlay already stays open with focus elsewhere.
+fn focus_loss(foreground: isize, game_window: isize, had_focus: bool, away: bool, place: impl FnOnce() -> FocusPlace) -> FocusLoss {
     if foreground != 0 && foreground == game_window {
         return FocusLoss::Ignore;
     }
@@ -630,47 +638,82 @@ fn focus_loss(foreground: isize, game_window: isize, had_focus: bool, left_works
     // The overlay lives on the game's workspace, so Hyprland already hides it
     // with the game and nothing else is covered. With focus following the
     // mouse, suspending here hid it whenever the pointer left the monitor.
-    if left_workspace() == Some(true) {
-        return FocusLoss::StayOpen;
+    // Asked on every unfocused frame, also while away: a shortcut can bring
+    // focus back to a window under the overlay without the overlay noticing.
+    match place() {
+        FocusPlace::OffGameWorkspace if away => FocusLoss::Ignore,
+        FocusPlace::OffGameWorkspace => FocusLoss::StayOpen,
+        FocusPlace::QueryFailed => FocusLoss::Ignore,
+        FocusPlace::NoWorkspaceInfo | FocusPlace::OnGameWorkspace => FocusLoss::Suspend,
     }
-    FocusLoss::Suspend
 }
 
 #[cfg(target_os = "linux")]
-fn focus_left_workspace(game_ws: Option<i64>) -> Option<bool> {
-    if !crate::hyprland::is_available() {
-        return None;
+fn hypr_focus_place(reply: Result<Option<crate::hyprland::ActiveWindow>, String>, game_ws: Option<i64>) -> FocusPlace {
+    let Some(game_ws) = game_ws else { return FocusPlace::NoWorkspaceInfo };
+    match reply {
+        Err(_) => FocusPlace::QueryFailed,
+        Ok(Some(aw)) if aw.workspace_id == game_ws => FocusPlace::OnGameWorkspace,
+        Ok(_) => FocusPlace::OffGameWorkspace,
     }
-    let game_ws = game_ws?;
-    Some(crate::hyprland::active_window().is_none_or(|aw| aw.workspace_id != game_ws))
+}
+
+#[cfg(target_os = "linux")]
+fn focus_place(game_ws: Option<i64>) -> FocusPlace {
+    if !crate::hyprland::is_available() {
+        return FocusPlace::NoWorkspaceInfo;
+    }
+    hypr_focus_place(crate::hyprland::query_active_window(), game_ws)
 }
 #[cfg(not(target_os = "linux"))]
-fn focus_left_workspace(_: Option<i64>) -> Option<bool> {
-    None
+fn focus_place(_: Option<i64>) -> FocusPlace {
+    FocusPlace::NoWorkspaceInfo
 }
 
 #[cfg(test)]
 mod focus_loss_tests {
-    use super::{FocusLoss, focus_loss};
+    use super::{FocusLoss, FocusPlace, focus_loss};
 
     const GAME: isize = 7;
 
     #[test]
     fn focus_moving_to_another_monitor_keeps_the_overlay_open() {
         // Focus follows the mouse: the pointer left for a window elsewhere.
-        assert_eq!(focus_loss(0, GAME, true, || Some(true)), FocusLoss::StayOpen);
+        assert_eq!(focus_loss(0, GAME, true, false, || FocusPlace::OffGameWorkspace), FocusLoss::StayOpen);
     }
 
     #[test]
     fn another_window_on_the_games_workspace_suspends_it() {
-        assert_eq!(focus_loss(0, GAME, true, || Some(false)), FocusLoss::Suspend);
-        assert_eq!(focus_loss(9, GAME, true, || None), FocusLoss::Suspend);
+        assert_eq!(focus_loss(0, GAME, true, false, || FocusPlace::OnGameWorkspace), FocusLoss::Suspend);
+        assert_eq!(focus_loss(9, GAME, true, false, || FocusPlace::NoWorkspaceInfo), FocusLoss::Suspend);
+    }
+
+    #[test]
+    fn focus_coming_back_to_the_games_workspace_while_away_suspends_it() {
+        // Focus went to another monitor, then a shortcut focused a window
+        // under the overlay: it must not keep covering that window.
+        assert_eq!(focus_loss(0, GAME, true, true, || FocusPlace::OnGameWorkspace), FocusLoss::Suspend);
+        assert_eq!(focus_loss(0, GAME, true, true, || FocusPlace::OffGameWorkspace), FocusLoss::Ignore);
+    }
+
+    #[test]
+    fn a_failed_query_changes_nothing() {
+        assert_eq!(focus_loss(0, GAME, true, false, || FocusPlace::QueryFailed), FocusLoss::Ignore);
+        assert_eq!(focus_loss(0, GAME, true, true, || FocusPlace::QueryFailed), FocusLoss::Ignore);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_query_failure_is_not_a_workspace_change() {
+        let failed = super::hypr_focus_place(Err("socket closed".into()), Some(1));
+        assert_eq!(failed, FocusPlace::QueryFailed);
+        assert_eq!(super::hypr_focus_place(Ok(None), Some(1)), FocusPlace::OffGameWorkspace);
     }
 
     #[test]
     fn the_game_itself_or_no_focus_yet_is_ignored() {
-        assert_eq!(focus_loss(GAME, GAME, true, || Some(false)), FocusLoss::Ignore);
-        assert_eq!(focus_loss(0, GAME, false, || Some(false)), FocusLoss::Ignore);
+        assert_eq!(focus_loss(GAME, GAME, true, false, || FocusPlace::OnGameWorkspace), FocusLoss::Ignore);
+        assert_eq!(focus_loss(0, GAME, false, false, || FocusPlace::OnGameWorkspace), FocusLoss::Ignore);
     }
 }
 
