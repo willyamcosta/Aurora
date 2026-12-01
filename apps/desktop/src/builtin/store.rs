@@ -26,6 +26,8 @@ mod suggest;
 mod micro;
 #[path = "store_points.rs"]
 mod points;
+#[path = "store_home.rs"]
+mod home;
 
 enum Load<T> {
     Loading,
@@ -63,6 +65,10 @@ pub struct Store {
     recs_asked: bool,
     /// Personal shelves built from the picks: (picks they came from, shelves).
     recs: Option<(model::StoreRecommendations, Shared<Arc<[Section]>>)>,
+    /// The front page as shown, kept until the store reloads.
+    home_layout: Option<home::HomeLayout>,
+    /// When the front page started waiting for the personal shelves.
+    picks_wait: Option<std::time::Instant>,
     /// A view opened inside the store, to record in Back/Forward history.
     nav_out: Option<Option<String>>,
     /// Set while the app navigates us (Back, Forward, links): don't record again.
@@ -160,6 +166,8 @@ impl Store {
             reviews: None,
             recs_asked: false,
             recs: None,
+            home_layout: None,
+            picks_wait: None,
             rt,
             egui,
             api: StoreClient::default(),
@@ -362,6 +370,7 @@ impl Store {
             self.api = self.api.with_locale(&country, language);
             self.locale = (country, language.to_string());
             self.front = None;
+            self.reset_home();
             self.details.clear();
             self.browse.clear();
             self.recent.clear();
@@ -377,13 +386,7 @@ impl Store {
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
     /// user's content preferences, `None` = not known yet (show a placeholder).
     fn safe(&mut self, id: AppId) -> Option<bool> {
-        if let Some(ids) = self.ratings.lock().unwrap().get(&id) {
-            return Some(!ids.iter().any(|d| self.hidden.contains(d)));
-        }
-        if !self.ratings_pending.contains(&id) {
-            self.ratings_pending.push(id);
-        }
-        None
+        content_rating(&self.ratings, &self.hidden, &mut self.ratings_pending, id)
     }
 
     /// Fetch content descriptors for everything that asked this frame.
@@ -617,6 +620,7 @@ impl Extension for Store {
             // A new account: its own picks and discovery queue.
             self.recs_asked = false;
             self.recs = None;
+            self.reset_home();
             self.discovery = None;
             self.discovery_wait = false;
             self.discovery_late = false;
@@ -793,6 +797,7 @@ impl Extension for Store {
                 } else {
                     self.hidden.insert(*id);
                 }
+                self.reset_home();
             }
         }
         ui.add_space(14.0);
@@ -844,6 +849,21 @@ fn view_key(v: &View) -> String {
         View::Cart => "cart".into(),
     }
 }
+
+/// [`Store::safe`] on separate fields, so it can run while others are borrowed.
+fn content_rating(ratings: &Mutex<HashMap<AppId, Vec<u32>>>, hidden: &std::collections::BTreeSet<u32>, pending: &mut Vec<AppId>, id: AppId) -> Option<bool> {
+    if let Some(ids) = ratings.lock().unwrap().get(&id) {
+        return Some(!ids.iter().any(|d| hidden.contains(d)));
+    }
+    if !pending.contains(&id) {
+        pending.push(id);
+    }
+    None
+}
+
+/// How long the front page waits for the personal shelves before showing
+/// the featured games without them.
+const PICKS_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Padding that clamps i8 margins for very wide windows.
 fn pad_margin(ui: &Ui, max: f32) -> f32 {
@@ -950,58 +970,61 @@ impl Store {
                 w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
                 if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
                     self.front = None;
+                    self.reset_home();
                 }
                 return;
             }
         };
-        // Hide items the user filtered out; wait for ratings before showing art.
-        let (spotlight, sections) = front.as_ref();
-        let spotlight: Vec<_> = spotlight.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-        let mut sections: Vec<_> = sections
-            .iter()
-            .map(|s| {
-                let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) != Some(false)).collect();
-                (s, items)
-            })
-            .collect();
         // Your picks first (Steam's discovery queues, friends, favourite tags),
-        // without games you own; the featured lists follow.
-        let recommendations = self.personal_sections();
-        let personal: Vec<_> = recommendations
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|s| {
-                let items: Vec<_> = s.items.iter().filter(|i| !self.owned.contains(&i.app_id) && self.safe(i.app_id) != Some(false)).collect();
-                (s, items)
-            })
-            .filter(|(_, items)| items.len() >= 3)
-            .collect();
-        let spotlight = match personal.first() {
-            Some((_, items)) => items.iter().copied().filter(|i| self.safe(i.app_id) == Some(true)).take(10).collect(),
-            None => spotlight,
-        };
-        for (_, items) in &mut sections {
-            items.retain(|i| !self.owned.contains(&i.app_id));
-        }
-        if spotlight.is_empty() && !self.ratings_pending.is_empty() {
+        // without games you own; the featured lists follow. Once shown, the
+        // page stays as it is until the store reloads.
+        let Some(layout) = self.settle_home(&front) else {
             let w_ = ui.available_width();
             let (r, _) = ui.allocate_exact_size(vec2(w_, 400.0), Sense::hover());
             w::skeleton(ui, t, r, t.corner());
-            ui.add_space(32.0);
-        }
-        if !spotlight.is_empty() {
-            if let Some((s, _)) = personal.first() {
-                ui.label(w::text_bold(&s.title, 20.0, t.text));
+            return;
+        };
+        if !layout.spotlight.is_empty() {
+            if let Some(title) = &layout.spotlight_title {
+                ui.label(w::text_bold(title, 20.0, t.text));
                 ui.add_space(8.0);
             }
+            let spotlight: Vec<_> = layout.spotlight.iter().collect();
             self.carousel(ui, t, &spotlight);
             ui.add_space(32.0);
         }
-        for (s, items) in personal.iter().skip(1).chain(sections.iter()) {
-            self.shelf(ui, t, s, items);
+        for s in &layout.shelves {
+            let items: Vec<_> = s.items.iter().collect();
+            self.shelf(ui, t, s, &items);
             ui.add_space(28.0);
         }
+        self.home_layout = Some(layout);
+    }
+
+    /// The front page to show: the one already shown, or a new one once
+    /// the games' ratings and (for a while) the personal shelves are in.
+    fn settle_home(&mut self, front: &StoreFront) -> Option<home::HomeLayout> {
+        let sections = self.personal_sections();
+        let picks = match (&self.recs, &sections) {
+            (_, Some(s)) => home::Picks::Ready(s),
+            (None, None) if self.recs_asked => home::Picks::Pending,
+            (Some((_, shelves)), None) if matches!(*shelves.lock().unwrap(), Load::Loading) => home::Picks::Pending,
+            _ => home::Picks::Unavailable,
+        };
+        let waited = self.picks_wait.get_or_insert_with(std::time::Instant::now).elapsed();
+        if matches!(picks, home::Picks::Pending) && self.home_layout.is_none() && waited < PICKS_WAIT {
+            self.egui.request_repaint_after(PICKS_WAIT.saturating_sub(waited));
+        }
+        let (ratings, hidden, pending) = (&self.ratings, &self.hidden, &mut self.ratings_pending);
+        let mut safe = |id| content_rating(ratings, hidden, pending, id);
+        let mut filter = home::Filter { safe: &mut safe, owned: &self.owned };
+        home::settle(self.home_layout.take(), front, picks, waited >= PICKS_WAIT, &mut filter)
+    }
+
+    /// Lay the front page out again from fresh data.
+    fn reset_home(&mut self) {
+        self.home_layout = None;
+        self.picks_wait = None;
     }
 
     /// Ask for the personal picks once signed in, and turn them into
