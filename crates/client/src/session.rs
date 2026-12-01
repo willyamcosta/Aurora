@@ -3351,8 +3351,13 @@ impl Online {
                     let overlay_sink = sink.clone();
                     let profile = move |target: SteamId| overlay_sink(Event::GameOverlay { app_id, dialog: "user:steamid".into(), target: target.to_string() });
                     let cloud_dir = match launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, vpad_started, Some(&stop_flag), started, profile) {
-                        Ok(()) if !steam_drm => Some(dir2),
-                        Ok(()) => None,
+                        Ok(failure) => {
+                            // A game that crashed may still have written saves worth uploading.
+                            if let Some(failure) = failure {
+                                sink(Event::Error(failure));
+                            }
+                            (!steam_drm).then_some(dir2)
+                        }
                         Err(e) => {
                             sink(Event::Error(e));
                             None
@@ -3429,7 +3434,7 @@ impl Online {
                             tokio::time::sleep(Duration::from_secs(300)).await;
                             launch::swap_loaded(&token);
                         });
-                        self.track(app_id, dir, child, sink, exit_tx)?;
+                        self.track(app_id, app.name.clone(), dir, child, sink, exit_tx)?;
                     }
                     Err(e) => {
                         launch::swap_exited(&token);
@@ -3456,7 +3461,7 @@ impl Online {
                         if let Some((_, tok)) = overlay {
                             self.launch_tokens.insert(app_id, tok);
                         }
-                        self.track(app_id, dir, child, sink, exit_tx)?;
+                        self.track(app_id, app.name.clone(), dir, child, sink, exit_tx)?;
                     }
                     Err(e) => {
                         if let Some((_, tok)) = overlay {
@@ -3471,7 +3476,7 @@ impl Online {
     }
 
     /// A game we started ourselves: we're the one "playing" it.
-    fn track(&mut self, app_id: AppId, dir: &std::path::Path, child: std::process::Child, sink: &Sink, exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>) -> Result<(), Error> {
+    fn track(&mut self, app_id: AppId, name: String, dir: &std::path::Path, child: std::process::Child, sink: &Sink, exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>) -> Result<(), Error> {
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.running.insert(app_id, child.id());
         self.stop_flags.insert(app_id, stop_flag.clone());
@@ -3484,10 +3489,14 @@ impl Online {
             self.unconnected_play.insert(app_id, (unix_now(), self.link == Link::Offline));
         }
         sink(Event::GameStarted { app_id });
-        let tx = exit_tx.clone();
+        let (tx, sink) = (exit_tx.clone(), sink.clone());
         let dir_owned = dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let _ = tx.send((launch::wait_in_dir_cancellable(app_id, &dir_owned, child, Some(&stop_flag)), None));
+            let exit = launch::wait_in_dir_cancellable(&dir_owned, child, Some(&stop_flag));
+            if let Some(failure) = exit.launch_failure(&name) {
+                sink(Event::Error(failure));
+            }
+            let _ = tx.send((app_id, None));
         });
         Ok(())
     }

@@ -853,19 +853,16 @@ fn post_exit_grace(initial_lifetime: Duration, descendant_lifetime: Option<Durat
 /// is empty, since a launcher can spawn the game before job assignment.
 #[cfg(test)]
 pub fn wait_in_dir(app_id: AppId, install_dir: &Path, child: Child) -> AppId {
-    wait_in_dir_cancellable(app_id, install_dir, child, None)
+    wait_in_dir_cancellable(install_dir, child, None);
+    app_id
 }
 
-pub(crate) fn wait_in_dir_cancellable(
-    app_id: AppId,
-    install_dir: &Path,
-    mut child: Child,
-    stop: Option<&std::sync::atomic::AtomicBool>,
-) -> AppId {
+pub(crate) fn wait_in_dir_cancellable(install_dir: &Path, mut child: Child, stop: Option<&std::sync::atomic::AtomicBool>) -> GameExit {
     #[cfg(windows)]
     let job = win::JobGuard::attach(&child);
     let started = Instant::now();
-    wait_all_inner(&mut child, started, stop);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let (status, mut ended) = wait_all_inner(&mut child, started, stop);
     #[cfg(windows)]
     {
         let initial_lifetime = started.elapsed();
@@ -902,10 +899,11 @@ pub(crate) fn wait_in_dir_cancellable(
             };
             std::thread::sleep(poll_delay);
         }
+        ended = empty_since.unwrap_or_else(Instant::now);
     }
     #[cfg(not(windows))]
     let _ = install_dir;
-    app_id
+    GameExit { status, lifetime: ended.duration_since(started), stopped: stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) }
 }
 
 /// Wait for a game: its first process, then (Linux) everything it started
@@ -917,10 +915,12 @@ pub fn wait_all(child: &mut Child) {
     wait_all_inner(child, Instant::now(), None);
 }
 
-fn wait_all_inner(child: &mut Child, started: Instant, stop: Option<&std::sync::atomic::AtomicBool>) {
-    let _ = child.wait();
+/// The first process's exit status, and when the last of the game's processes
+/// was seen running (not counting the grace spent making sure).
+fn wait_all_inner(child: &mut Child, started: Instant, stop: Option<&std::sync::atomic::AtomicBool>) -> (Option<std::process::ExitStatus>, Instant) {
+    let status = child.wait().ok();
     #[cfg(not(windows))]
-    {
+    let ended = {
         // A launcher handing over can leave its group empty for a moment
         // (dowser: none for ~0.1 s, then the Paradox Launcher), so the game
         // only counts as closed once the group stays empty for the adaptive grace.
@@ -957,9 +957,45 @@ fn wait_all_inner(child: &mut Child, started: Instant, stop: Option<&std::sync::
             };
             std::thread::sleep(poll_delay);
         }
-    }
+        empty_since.unwrap_or_else(Instant::now)
+    };
     #[cfg(windows)]
-    let _ = (started, stop);
+    let ended = {
+        let _ = (started, stop);
+        Instant::now()
+    };
+    (status, ended)
+}
+
+/// How a game we waited on ended: its first process's exit status, how long
+/// it and everything it started ran, and whether the player stopped it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GameExit {
+    pub(crate) status: Option<std::process::ExitStatus>,
+    pub(crate) lifetime: Duration,
+    pub(crate) stopped: bool,
+}
+
+impl GameExit {
+    /// The error to show when the game failed right after starting, which
+    /// would otherwise look like the player quitting.
+    pub(crate) fn launch_failure(&self, name: &str) -> Option<String> {
+        // Long enough for Proton or a launcher to fail, well short of play.
+        const EARLY: Duration = Duration::from_secs(10);
+        let status = self.status.filter(|s| !s.success())?;
+        if self.stopped || self.lifetime >= EARLY {
+            return None;
+        }
+        Some(format!("{name} closed right after starting ({})", describe_exit(status)))
+    }
+}
+
+fn describe_exit(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return format!("killed by signal {signal}");
+    }
+    status.code().map_or_else(|| status.to_string(), |code| format!("exit code {code}"))
 }
 
 /// Any live (not zombie) process in process group `pgid`?
@@ -1510,7 +1546,7 @@ pub fn run_through_host(
     overlay: Option<(u16, &str)>,
     ignore_physical_pads: bool,
     started: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     run_through_host_cancellable(app, install_dir, args, account, token, steam_id, model::PersonaState::Online, overlay, ignore_physical_pads, None, started, |_| {})
 }
 
@@ -1528,7 +1564,7 @@ pub(crate) fn run_through_host_cancellable(
     stop: Option<&std::sync::atomic::AtomicBool>,
     started: impl FnOnce(),
     profile: impl FnMut(u64) + Send + 'static,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use std::io::{BufRead, BufReader, Write};
     use std::sync::mpsc;
 
@@ -1615,7 +1651,7 @@ pub(crate) fn run_through_host_cancellable(
         drop(stdin);
         let _ = host.kill();
         let _ = host.wait();
-        return Ok(());
+        return Ok(None);
     }
     if !ready {
         let _ = host.kill();
@@ -1657,7 +1693,7 @@ pub(crate) fn run_through_host_cancellable(
         }
     };
     started();
-    wait_in_dir_cancellable(app.app_id, install_dir, child, stop);
+    let exit = wait_in_dir_cancellable(install_dir, child, stop);
 
     // Game closed: drop the pipe so the host signs out and exits, and reap it
     // asynchronously so the launcher's Play/Stop state updates right away.
@@ -1679,7 +1715,7 @@ pub(crate) fn run_through_host_cancellable(
         // Fallback if thread creation fails: clean up synchronously (rare).
         tracing::warn!("couldn't spawn steamhost-reap thread");
     }
-    Ok(())
+    Ok(exit.launch_failure(&app.name))
 }
 
 /// The game launch for the headless-host path: the normal command (Proton on
@@ -3557,6 +3593,39 @@ mod tests {
         super::wait_all(&mut child);
         assert!(t.elapsed() >= Duration::from_millis(1500), "returned after {:?}", t.elapsed());
         assert!(!super::group_alive(child.id()));
+    }
+
+    #[cfg(not(windows))]
+    fn exit_of(script: &str, stop: bool) -> GameExit {
+        use std::os::unix::process::CommandExt;
+        let child = Command::new("sh").args(["-c", script]).process_group(0).spawn().unwrap();
+        let flag = std::sync::atomic::AtomicBool::new(stop);
+        super::wait_in_dir_cancellable(Path::new("/nonexistent"), child, Some(&flag))
+    }
+
+    /// A game that dies on start (Proton that can't run, a missing library)
+    /// must be reported, not shown as a normal quit.
+    #[cfg(not(windows))]
+    #[test]
+    fn reports_a_game_that_fails_right_after_starting() {
+        // The grace spent making sure nothing else runs isn't play time, or a
+        // game dying at 8 s would count as 10 s and slip past the cutoff.
+        let quick = exit_of("exit 5", false);
+        assert!(quick.lifetime < Duration::from_secs(1), "lifetime counted the grace: {:?}", quick.lifetime);
+        let failure = exit_of("exit 127", false).launch_failure("Some Game").expect("an error for the early failure");
+        assert!(failure.contains("Some Game") && failure.contains("127"), "{failure}");
+        assert_eq!(exit_of("exit 0", false).launch_failure("Some Game"), None);
+        assert_eq!(exit_of("exit 1", true).launch_failure("Some Game"), None, "a stop the player asked for isn't a failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_runs_and_signals_in_launch_failures() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |raw: i32, secs: u64| GameExit { status: Some(std::process::ExitStatus::from_raw(raw)), lifetime: Duration::from_secs(secs), stopped: false };
+        assert_eq!(exit(1 << 8, 600).launch_failure("Some Game"), None, "a crash after playing isn't a failed launch");
+        assert!(exit(9, 1).launch_failure("Some Game").is_some_and(|m| m.contains("signal 9")));
+        assert_eq!(GameExit { status: None, lifetime: Duration::ZERO, stopped: false }.launch_failure("Some Game"), None);
     }
 
     /// The real hand-off: Cities: Skylines' dowser leaves its group empty for
