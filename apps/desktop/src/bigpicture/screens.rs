@@ -1318,23 +1318,23 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     }
     y += 72.0 * s + 44.0 * s;
     let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
+    let front = front.map(|front| front.map(|front| {
+        let (featured, sections) = &*front;
+        let ids: Vec<AppId> = featured.iter().chain(sections.iter().flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
+        let shown: std::collections::HashMap<AppId, Option<bool>> = with_store(f.app, f.actions, |st, _| ids.iter().map(|id| (*id, st.shown(*id))).collect()).unwrap_or_default();
+        (front, shown)
+    }));
     match front {
-        None => {
-            heading(ui, f, &mut y, t!("Featured"));
-            for i in 0..3 {
-                let r = Rect::from_min_size(pos2(f.view.left() + f.pad + i as f32 * 586.0 * s, y), vec2(560.0 * s, 320.0 * s));
-                paint::skeleton(ui, &f.t, r, paint::radius(10.0 * s));
-            }
-            y += 400.0 * s;
-        }
+        // Tiles whose content rating isn't known yet could disappear once it
+        // is, moving everything after them under the cursor: wait for all.
+        None => store_skeleton(ui, f, &mut y),
+        Some(Ok((_, shown))) if !ratings_known(&shown) => store_skeleton(ui, f, &mut y),
         Some(Err(e)) => {
             empty(bp, ui, f, y, icons::WARNING, t!("The store couldn't load"), &i18n::tr_dyn(&e), None);
             y += 400.0 * s;
         }
-        Some(Ok(front)) => {
+        Some(Ok((front, shown))) => {
             let (featured, sections) = &*front;
-            let ids: Vec<AppId> = featured.iter().chain(sections.iter().flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
-            let shown: std::collections::HashMap<AppId, Option<bool>> = with_store(f.app, f.actions, |st, _| ids.iter().map(|id| (*id, st.shown(*id))).collect()).unwrap_or_default();
             let ok = |id: &AppId| shown.get(id).copied().flatten() != Some(false);
             let featured: Vec<&store::Item> = featured.iter().filter(|i| ok(&i.app_id)).collect();
             let mut order = 0;
@@ -1364,6 +1364,20 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
     }
     y - top + 20.0 * s
+}
+
+fn store_skeleton(ui: &mut Ui, f: &mut Frame, y: &mut f32) {
+    let s = f.s;
+    heading(ui, f, y, t!("Featured"));
+    for i in 0..3 {
+        let r = Rect::from_min_size(pos2(f.view.left() + f.pad + i as f32 * 586.0 * s, *y), vec2(560.0 * s, 320.0 * s));
+        paint::skeleton(ui, &f.t, r, paint::radius(10.0 * s));
+    }
+    *y += 400.0 * s;
+}
+
+fn ratings_known(shown: &std::collections::HashMap<AppId, Option<bool>>) -> bool {
+    shown.values().all(Option::is_some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2616,5 +2630,20 @@ mod compatibility_tests {
         assert_eq!(choices.iter().map(|row| row.0).collect::<Vec<_>>(), [
             None, Some(client::NATIVE), Some(client::DEFAULT_PROTON), Some("proton_10"),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod store_tab_tests {
+    use super::*;
+
+    /// A tile drawn before its content rating is known can vanish once it
+    /// is, shifting every tile after it; the store tab waits for all of them.
+    #[test]
+    fn store_tiles_wait_for_every_content_rating() {
+        let mut shown: std::collections::HashMap<AppId, Option<bool>> = [(10, Some(true)), (11, None), (12, Some(false))].into_iter().collect();
+        assert!(!ratings_known(&shown));
+        shown.insert(11, Some(true));
+        assert!(ratings_known(&shown));
     }
 }
