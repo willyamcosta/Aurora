@@ -140,6 +140,9 @@ pub struct Overlay {
     focused: bool,
     /// The overlay window actually received focus after requesting it.
     had_focus: bool,
+    /// The open overlay lost focus to another monitor or workspace: it stays
+    /// up over the game, but Shift+Tab is left to whatever has focus.
+    away: bool,
     /// The window that had focus when the overlay opened (the game), so it
     /// gets focus back when the overlay closes.
     game_window: isize,
@@ -240,6 +243,7 @@ impl Overlay {
             pending_steam_links: Vec::new(),
             focused: false,
             had_focus: false,
+            away: false,
             game_window: 0,
             passthrough: None,
             fallback_vp_active: false,
@@ -376,10 +380,11 @@ impl Overlay {
             self.suspended = false;
             self.focused = false;
             self.had_focus = false;
+            self.away = false;
             self.game_window = foreground_window();
             repaint_fallback(ctx);
         }
-        let want = fallback && self.enabled && ((self.open && !self.suspended) || self.game_front);
+        let want = fallback && self.enabled && ((self.open && !self.suspended && !self.away) || self.game_front);
         let Some(m) = &self.manager else { return };
         if want && !self.registered {
             self.registered = m.register(self.hotkey).map_err(|e| tracing::warn!("Shift+Tab: {e}")).is_ok();
@@ -410,6 +415,7 @@ impl Overlay {
         self.ingame = None;
         self.open = false;
         self.suspended = false;
+        self.away = false;
         self.fps = None;
         self.screenshots.clear();
         self.screenshots_dirty = true;
@@ -456,6 +462,7 @@ impl Overlay {
             self.suspended = false;
             self.focused = false;
             self.had_focus = false;
+            self.away = false;
             self.hypr_placed = false;
             self.game_window = foreground_window();
             #[cfg(target_os = "linux")]
@@ -472,6 +479,7 @@ impl Overlay {
 
     fn close(&mut self) {
         self.open = false;
+        self.away = false;
         self.hypr_placed = false;
         let suspended = std::mem::take(&mut self.suspended);
         // Give the keyboard back to the game and keep any pinned windows above it.
@@ -503,15 +511,21 @@ impl Overlay {
         match ctx.input(|i| i.viewport().focused) {
             Some(true) => {
                 self.had_focus = true;
+                self.away = false;
                 false
             }
             Some(false) => {
-                let foreground = foreground_window();
-                if foreground != 0 && foreground == self.game_window {
+                if self.away {
                     return false;
                 }
-                if !self.had_focus && (foreground == 0 || self.game_window == 0) {
-                    return false;
+                let game_ws = self.game_hypr_ws.as_ref().map(|(id, _)| *id);
+                match focus_loss(foreground_window(), self.game_window, self.had_focus, || focus_left_workspace(game_ws)) {
+                    FocusLoss::Ignore => return false,
+                    FocusLoss::StayOpen => {
+                        self.away = true;
+                        return false;
+                    }
+                    FocusLoss::Suspend => {}
                 }
                 // Alt+Tab already selected another window. Hide until the game returns.
                 self.suspended = true;
@@ -590,6 +604,72 @@ impl Overlay {
             let s = self.win(*w);
             s.open && s.pinned && (*w != Win::Chat || self.chat_with.is_some())
         })
+    }
+}
+
+/// What the open window overlay does when its window loses keyboard focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusLoss {
+    Ignore,
+    /// Keep showing the overlay over the game.
+    StayOpen,
+    /// Hide it until the game is in front again.
+    Suspend,
+}
+
+/// `left_workspace` says, on Hyprland only, whether focus went off the game's
+/// workspace (another monitor, or another workspace on the game's monitor).
+fn focus_loss(foreground: isize, game_window: isize, had_focus: bool, left_workspace: impl FnOnce() -> Option<bool>) -> FocusLoss {
+    if foreground != 0 && foreground == game_window {
+        return FocusLoss::Ignore;
+    }
+    if !had_focus && (foreground == 0 || game_window == 0) {
+        return FocusLoss::Ignore;
+    }
+    // The overlay lives on the game's workspace, so Hyprland already hides it
+    // with the game and nothing else is covered. With focus following the
+    // mouse, suspending here hid it whenever the pointer left the monitor.
+    if left_workspace() == Some(true) {
+        return FocusLoss::StayOpen;
+    }
+    FocusLoss::Suspend
+}
+
+#[cfg(target_os = "linux")]
+fn focus_left_workspace(game_ws: Option<i64>) -> Option<bool> {
+    if !crate::hyprland::is_available() {
+        return None;
+    }
+    let game_ws = game_ws?;
+    Some(crate::hyprland::active_window().is_none_or(|aw| aw.workspace_id != game_ws))
+}
+#[cfg(not(target_os = "linux"))]
+fn focus_left_workspace(_: Option<i64>) -> Option<bool> {
+    None
+}
+
+#[cfg(test)]
+mod focus_loss_tests {
+    use super::{FocusLoss, focus_loss};
+
+    const GAME: isize = 7;
+
+    #[test]
+    fn focus_moving_to_another_monitor_keeps_the_overlay_open() {
+        // Focus follows the mouse: the pointer left for a window elsewhere.
+        assert_eq!(focus_loss(0, GAME, true, || Some(true)), FocusLoss::StayOpen);
+    }
+
+    #[test]
+    fn another_window_on_the_games_workspace_suspends_it() {
+        assert_eq!(focus_loss(0, GAME, true, || Some(false)), FocusLoss::Suspend);
+        assert_eq!(focus_loss(9, GAME, true, || None), FocusLoss::Suspend);
+    }
+
+    #[test]
+    fn the_game_itself_or_no_focus_yet_is_ignored() {
+        assert_eq!(focus_loss(GAME, GAME, true, || Some(false)), FocusLoss::Ignore);
+        assert_eq!(focus_loss(0, GAME, false, || Some(false)), FocusLoss::Ignore);
     }
 }
 
