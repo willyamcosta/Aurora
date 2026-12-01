@@ -25,6 +25,8 @@ use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
 
 mod achievement_notifications;
+#[cfg(all(test, target_os = "linux"))]
+mod window_tests;
 
 /// The overlay's windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1628,7 +1630,15 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
         .movable(active)
         .interactable(active)
         .collapsible(false)
-        .show(ctx, |ui| {
+        .show(ctx, |window_ui| {
+            // egui grows the window to fit the resize UI's measured content.
+            let bounds = window_ui.available_rect_before_wrap();
+            window_ui.advance_cursor_after_rect(bounds);
+            if window_ui.is_sizing_pass() {
+                return;
+            }
+            let mut ui = window_ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            ui.set_clip_rect(ui.clip_rect().intersect(bounds));
             ui.multiply_opacity(opacity.max(0.35));
             if active {
                 ui.horizontal(|ui| {
@@ -1649,7 +1659,7 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
                 ui.separator();
                 ui.add_space(4.0);
             }
-            body(app, ui);
+            body(app, &mut ui);
         });
     let s = app.overlay.win_mut(win);
     s.opacity = level;
