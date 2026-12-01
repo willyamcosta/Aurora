@@ -41,6 +41,10 @@ pub struct Price {
     pub final_: Option<u64>,
     pub discount: u8,
     pub currency: String,
+    /// Steam's own text for `final_`/`initial`, for answers that give no
+    /// currency code (`IStoreBrowseService`).
+    pub formatted_final: Option<String>,
+    pub formatted_initial: Option<String>,
 }
 
 impl Price {
@@ -51,11 +55,14 @@ impl Price {
     pub fn label(&self) -> String {
         match self.final_ {
             Some(0) | None => "Free".into(),
-            Some(c) => Self::format(c, &self.currency),
+            Some(c) => self.formatted_final.clone().unwrap_or_else(|| Self::format(c, &self.currency)),
         }
     }
     pub fn original_label(&self) -> Option<String> {
-        (self.discount > 0).then(|| self.initial.map(|c| Self::format(c, &self.currency))).flatten()
+        if self.discount == 0 {
+            return None;
+        }
+        self.formatted_initial.clone().or_else(|| self.initial.map(|c| Self::format(c, &self.currency)))
     }
 }
 
@@ -281,6 +288,7 @@ impl StoreClient {
                         initial: Some(p.initial),
                         final_: Some(p.final_),
                         currency: p.currency,
+                        ..Default::default()
                     })
                     .unwrap_or_default(),
             })
@@ -328,6 +336,7 @@ impl StoreClient {
                 final_: Some(p.final_),
                 discount: p.discount_percent,
                 currency: p.currency,
+                ..Default::default()
             }),
             screenshots: d
                 .screenshots
@@ -432,6 +441,7 @@ impl From<RawItem> for Item {
                 final_: i.final_price,
                 discount: i.discount_percent,
                 currency: i.currency,
+                ..Default::default()
             },
         }
     }

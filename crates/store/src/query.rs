@@ -282,14 +282,23 @@ impl From<RawItem> for QueryItem {
             None => (Some(0), None, 0),
         };
         let reviews = i.reviews.and_then(|r| r.summary_filtered);
+        let formatted_price = bpo.as_ref().and_then(|b| b.formatted_final_price.clone());
+        let formatted_original = bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| b.formatted_original_price.clone());
         QueryItem {
             app_id: i.appid,
             name: i.name,
             header,
             capsule,
-            price: Price { initial: initial.or(final_), final_, discount, currency: String::new() },
-            formatted_price: bpo.as_ref().and_then(|b| b.formatted_final_price.clone()),
-            formatted_original: bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| b.formatted_original_price.clone()),
+            price: Price {
+                initial: initial.or(final_),
+                final_,
+                discount,
+                currency: String::new(),
+                formatted_final: formatted_price.clone(),
+                formatted_initial: formatted_original.clone(),
+            },
+            formatted_price,
+            formatted_original,
             package_id: bpo.as_ref().and_then(|b| b.packageid),
             giftable: bpo.as_ref().and_then(|b| b.user_can_purchase_as_gift).unwrap_or(false),
             discount_ends: bpo.as_ref().filter(|b| b.discount_pct.unwrap_or(0) > 0).and_then(|b| b.active_discounts.iter().filter_map(|d| d.discount_end_date).filter(|d| *d > 0).min()).unwrap_or(0),
@@ -473,5 +482,33 @@ mod package_tests {
         let r: GetPackages = serde_json::from_str(json).unwrap();
         let p = &r.response.store_items[0];
         assert_eq!((p.id, p.name.as_str(), p.included_appids.clone()), (244390, "Rust", vec![252490]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QueryItem, RawItem};
+
+    fn item(purchase: serde_json::Value) -> QueryItem {
+        let raw: RawItem = serde_json::from_value(serde_json::json!({ "appid": 10, "name": "Game", "best_purchase_option": purchase })).unwrap();
+        QueryItem::from(raw)
+    }
+
+    #[test]
+    fn price_label_keeps_the_store_currency() {
+        let q = item(serde_json::json!({
+            "final_price_in_cents": "7497",
+            "original_price_in_cents": "9996",
+            "discount_pct": 25,
+            "formatted_final_price": "R$ 74,97",
+            "formatted_original_price": "R$ 99,96",
+        }));
+        assert_eq!(q.price.label(), "R$ 74,97");
+        assert_eq!(q.price.original_label().as_deref(), Some("R$ 99,96"));
+    }
+
+    #[test]
+    fn free_items_stay_free() {
+        assert_eq!(item(serde_json::Value::Null).price.label(), "Free");
     }
 }
