@@ -2694,9 +2694,10 @@ impl Library {
                                 ui.add_space(20.0);
                                 ui.scope(|ui| w::stat(ui, t, t!("Steam features"), mode)).response.on_hover_text(why);
                             }
-                        } else if let Some(o) = &owned {
-                            let size: u64 = o.depots.iter().filter(|d| d.dlc_app.is_none() && (d.os.is_empty() || d.os.contains("windows"))).filter_map(|d| d.download_size("public")).sum();
-                            if size > 0 {
+                        } else if owned.is_some() {
+                            // The install dialog's default build.
+                            let download = fresh_install_sizes(self.games.get(&id), ctx, id, "windows").download;
+                            if let Some(size) = download.filter(|&b| b > 0) {
                                 w::stat(ui, t, t!("Download size"), &format!("≈ {}", ui::bytes(size)));
                             }
                         }
@@ -3024,20 +3025,8 @@ impl Library {
     /// `platform`: the build to download ("windows", "linux"; empty keeps
     /// the installed one, else Windows).
     fn queue_install_as(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String) {
-        let s = self.games.get(&id).cloned().unwrap_or_default();
-        let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
-        let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
-        let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
-        ctx.send(Command::Install(client::download::InstallRequest {
-            app_id: id,
-            library,
-            steam_root,
-            branch: if s.branch.is_empty() { "public".into() } else { s.branch.clone() },
-            language,
-            skip_dlc: s.disabled_dlc.iter().copied().collect(),
-            add_dlc: s.enabled_dlc.iter().copied().collect(),
-            platform,
-        }));
+        let req = install_request(self.games.get(&id), ctx, id, library, platform);
+        ctx.send(Command::Install(req));
         ctx.toast(t!("Added to downloads"));
     }
 
@@ -3093,7 +3082,11 @@ impl Library {
                 }
             }
             ui.add_space(8.0);
-            let size = dlg.size(ctx);
+            let sizes = fresh_install_sizes(self.games.get(&id), ctx, id, &dlg.platform);
+            if let Some(download) = sizes.download.filter(|&b| b > 0) {
+                ui.label(w::text(t!("Download size: {size}", size = ui::bytes(download)), 13.5, t.text));
+            }
+            let size = sizes.disk;
             if size > 0 {
                 ui.label(w::text(t!("Space required: {size}", size = ui::bytes(size)), 13.5, t.text));
                 if fs4_free(&dlg.library).is_some_and(|f| f < size) {
@@ -3867,6 +3860,35 @@ fn fs4_free(path: &std::path::Path) -> Option<u64> {
     fs4::available_space(path).ok()
 }
 
+/// What installing `id` sends to the downloader, from the game's settings.
+fn install_request(settings: Option<&GameSettings>, ctx: &Ctx, id: AppId, library: Option<PathBuf>, platform: String) -> client::download::InstallRequest {
+    let s = settings.cloned().unwrap_or_default();
+    let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
+    let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
+    let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
+    client::download::InstallRequest {
+        app_id: id,
+        library,
+        steam_root,
+        branch: if s.branch.is_empty() { "public".into() } else { s.branch.clone() },
+        language,
+        skip_dlc: s.disabled_dlc.iter().copied().collect(),
+        add_dlc: s.enabled_dlc.iter().copied().collect(),
+        platform,
+    }
+}
+
+/// Download and disk sizes of a fresh install, from the same depot plan the
+/// downloader uses (language, OS, 64-bit, owned DLC, branch).
+fn fresh_install_sizes(settings: Option<&GameSettings>, ctx: &Ctx, id: AppId, platform: &str) -> client::download::InstallSizes {
+    let Some(apps) = ctx.state.apps.as_ref() else { return Default::default() };
+    let Some(app) = apps.get(&id) else { return Default::default() };
+    // The downloader counts every app in the library as owned (session.rs, before `download::run`).
+    let owned: HashSet<AppId> = apps.keys().copied().collect();
+    let req = install_request(settings, ctx, id, None, platform.to_string());
+    client::download::install_sizes(app, &owned, &req, &HashSet::new())
+}
+
 pub(crate) struct InstallDialog {
     app: AppId,
     libraries: Vec<std::path::PathBuf>,
@@ -3891,17 +3913,6 @@ impl InstallDialog {
         // Pick the library with the most free space.
         let library = libraries.iter().max_by_key(|l| fs4_free(l).unwrap_or(0)).cloned().unwrap_or_default();
         Self { app, libraries, library, desktop: true, platform: "windows".into(), choose_platform }
-    }
-
-    /// Disk space the chosen build takes once installed (base game, no DLC).
-    fn size(&self, ctx: &Ctx) -> u64 {
-        let os = self.platform.as_str();
-        ctx.state
-            .apps
-            .as_ref()
-            .and_then(|a| a.get(&self.app))
-            .map(|o| o.depots.iter().filter(|d| d.dlc_app.is_none() && !d.shared_install && (d.os.is_empty() || d.os.split(',').any(|x| x.trim() == os))).filter_map(|d| d.manifest("public").map(|m| m.1)).sum())
-            .unwrap_or(0)
     }
 }
 
@@ -5671,7 +5682,7 @@ impl Library {
         let mut d = InstallDialog::new(id, ctx);
         d.platform = platform.into();
         let libraries = d.libraries.iter().map(|l| (l.clone(), fs4_free(l).unwrap_or(0))).collect();
-        let size = d.size(ctx);
+        let size = fresh_install_sizes(self.games.get(&id), ctx, id, platform).disk;
         InstallPlan { libraries, default: d.library, size, choose_platform: d.choose_platform }
     }
 

@@ -533,6 +533,7 @@
 "Install to" = "Установить в"
 "{size} free" = "свободно {size}"
 "Choose another folder…" = "Выбрать другую папку…"
+"Download size: {size}" = "Размер загрузки: {size}"
 "Space required: {size}" = "Нужно места: {size}"
 "Not enough free space on this drive." = "На этом диске недостаточно места."
 "Create a desktop shortcut" = "Создать ярлык на рабочем столе"

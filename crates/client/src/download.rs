@@ -81,6 +81,24 @@ pub fn pick_depots<'a>(app: &'a OwnedApp, owned: &HashSet<AppId>, req: &InstallR
     out
 }
 
+/// What the depots [`pick_depots`] chooses cost, on the request's branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InstallSizes {
+    /// Compressed bytes fetched from the CDN; unknown when any picked depot
+    /// lacks PICS's "download" size, so a partial sum never shows as the total.
+    pub download: Option<u64>,
+    /// Bytes the unpacked files take on disk.
+    pub disk: u64,
+}
+
+pub fn install_sizes(app: &OwnedApp, owned: &HashSet<AppId>, req: &InstallRequest, installed: &HashSet<u32>) -> InstallSizes {
+    let depots = pick_depots(app, owned, req, installed);
+    InstallSizes {
+        download: depots.iter().map(|d| d.download_size(&req.branch)).sum(),
+        disk: depots.iter().filter_map(|d| d.manifest(&req.branch)).map(|m| m.1).sum(),
+    }
+}
+
 pub async fn content_servers(conn: &Connection, cell_id: u32) -> Result<Vec<depot::Server>, String> {
     let r: CContentServerDirectoryGetServersForSteamPipeResponse = conn
         .call(
@@ -583,6 +601,45 @@ mod tests {
         assert_eq!(ids, vec![13]);
         assert_eq!(platform_for(&app, &req, &installed), "windows");
         assert!(has_build(&app, "linux") && has_build(&app, "windows") && !has_build(&app, "macos"));
+    }
+
+    #[test]
+    fn install_sizes_count_only_the_picked_depots() {
+        let d = |id, os: &str, arch: &str, lang: &str, dlc: Option<u32>, (disk, download): (u64, u64)| model::DepotInfo {
+            id,
+            os: os.into(),
+            arch: arch.into(),
+            language: lang.into(),
+            dlc_app: dlc,
+            manifests: vec![("public".into(), 1, disk), ("beta".into(), 2, disk * 2)],
+            download_sizes: vec![("public".into(), download), ("beta".into(), download * 2)],
+            ..Default::default()
+        };
+        let app = OwnedApp {
+            app_id: 10,
+            depots: vec![
+                d(11, "windows", "64", "", None, (1000, 300)),
+                d(12, "windows", "32", "", None, (900, 250)),
+                d(13, "linux", "", "", None, (800, 200)),
+                d(14, "", "", "german", None, (50, 20)),
+                d(15, "", "", "english", None, (40, 10)),
+                d(16, "windows", "", "", Some(99), (100, 30)),
+                d(17, "windows", "", "", Some(98), (70, 5)),
+            ],
+            ..Default::default()
+        };
+        let owned: HashSet<AppId> = [99].into_iter().collect();
+        let req = InstallRequest { app_id: 10, library: ".".into(), steam_root: ".".into(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: "windows".into() };
+        // 64-bit Windows, English, owned DLC 99; not 32-bit, Linux, German or unowned DLC 98.
+        assert_eq!(install_sizes(&app, &owned, &req, &HashSet::new()), InstallSizes { download: Some(340), disk: 1140 });
+        let beta = InstallRequest { branch: "beta".into(), skip_dlc: vec![99], ..req.clone() };
+        assert_eq!(install_sizes(&app, &owned, &beta, &HashSet::new()), InstallSizes { download: Some(620), disk: 2080 });
+        let linux = InstallRequest { platform: "linux".into(), ..req.clone() };
+        assert_eq!(install_sizes(&app, &owned, &linux, &HashSet::new()), InstallSizes { download: Some(210), disk: 840 });
+        // A depot without a known download size leaves the total unknown rather than short.
+        let mut old = app.clone();
+        old.depots[0].download_sizes.clear();
+        assert_eq!(install_sizes(&old, &owned, &req, &HashSet::new()).download, None);
     }
 }
 

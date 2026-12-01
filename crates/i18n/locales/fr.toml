@@ -485,6 +485,7 @@
 "Install to" = "Installer dans"
 "{size} free" = "{size} libres"
 "Choose another folder…" = "Choisir un autre dossier…"
+"Download size: {size}" = "Taille du téléchargement : {size}"
 "Space required: {size}" = "Espace requis : {size}"
 "Not enough free space on this drive." = "Pas assez d'espace libre sur ce disque."
 "Create a desktop shortcut" = "Créer un raccourci sur le bureau"
