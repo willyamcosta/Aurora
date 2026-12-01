@@ -216,11 +216,20 @@ pub struct DepotInfo {
     pub shared_install: bool,
     /// (branch, manifest gid, size in bytes)
     pub manifests: Vec<(String, u64, u64)>,
+    /// (branch, compressed bytes to download); the manifest size above is
+    /// what the files take on disk once unpacked.
+    #[serde(default)]
+    pub download_sizes: Vec<(String, u64)>,
 }
 
 impl DepotInfo {
     pub fn manifest(&self, branch: &str) -> Option<(u64, u64)> {
         self.manifests.iter().find(|m| m.0 == branch).or_else(|| self.manifests.iter().find(|m| m.0 == "public")).map(|m| (m.1, m.2))
+    }
+
+    pub fn download_size(&self, branch: &str) -> Option<u64> {
+        let sizes = &self.download_sizes;
+        sizes.iter().find(|m| m.0 == branch).or_else(|| sizes.iter().find(|m| m.0 == "public")).map(|m| m.1)
     }
 }
 

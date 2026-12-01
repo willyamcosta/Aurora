@@ -2695,7 +2695,7 @@ impl Library {
                                 ui.scope(|ui| w::stat(ui, t, t!("Steam features"), mode)).response.on_hover_text(why);
                             }
                         } else if let Some(o) = &owned {
-                            let size: u64 = o.depots.iter().filter(|d| d.dlc_app.is_none() && (d.os.is_empty() || d.os.contains("windows"))).filter_map(|d| d.manifest("public").map(|m| m.1)).sum();
+                            let size: u64 = o.depots.iter().filter(|d| d.dlc_app.is_none() && (d.os.is_empty() || d.os.contains("windows"))).filter_map(|d| d.download_size("public")).sum();
                             if size > 0 {
                                 w::stat(ui, t, t!("Download size"), &format!("≈ {}", ui::bytes(size)));
                             }
@@ -3893,7 +3893,7 @@ impl InstallDialog {
         Self { app, libraries, library, desktop: true, platform: "windows".into(), choose_platform }
     }
 
-    /// Download size of the chosen build (base game, no DLC).
+    /// Disk space the chosen build takes once installed (base game, no DLC).
     fn size(&self, ctx: &Ctx) -> u64 {
         let os = self.platform.as_str();
         ctx.state
