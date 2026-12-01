@@ -2030,8 +2030,12 @@ impl HostPidFile {
     }
 
     fn write(path: PathBuf, pid: u32) -> Option<HostPidFile> {
+        // No ~/.steam: steam_api has no steamclient to load from there
+        // either, so a pid file alone wouldn't help; don't leave a stray dir.
+        if !path.parent()?.is_dir() {
+            return None;
+        }
         let saved = std::fs::read_to_string(&path).ok();
-        let _ = std::fs::create_dir_all(path.parent()?);
         let ours = format!("{pid}\n");
         if let Err(e) = std::fs::write(&path, &ours) {
             tracing::warn!("couldn't write {}: {e}", path.display());
@@ -3590,6 +3594,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sir-pid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join(".steam").join("steam.pid");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // No file before: written, then removed.
         let f = super::HostPidFile::write(path.clone(), 4242).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "4242\n");
@@ -3604,6 +3609,18 @@ mod tests {
         std::fs::write(&path, "777\n").unwrap();
         drop(f);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "777\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn host_pid_file_needs_an_existing_dot_steam() {
+        let dir = std::env::temp_dir().join(format!("sir-pid-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dot_steam = dir.join(".steam");
+        assert!(super::HostPidFile::write(dot_steam.join("steam.pid"), 4242).is_none());
+        assert!(!dot_steam.exists(), "created a stray .steam");
         let _ = std::fs::remove_dir_all(dir);
     }
 
