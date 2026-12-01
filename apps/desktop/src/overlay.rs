@@ -25,6 +25,7 @@ use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
 
 mod achievement_notifications;
+mod panel_layout;
 
 /// The overlay's windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1772,8 +1773,10 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
     }
     let opacity = if active { 1.0 } else { s.opacity };
     let (mut close, mut pin, mut level) = (false, false, s.opacity);
+    let id = egui::Id::unique(("ov-window", win as u8));
+    panel_layout::restore(ctx, id);
     egui::Window::new(title)
-        .id(egui::Id::unique(("ov-window", win as u8)))
+        .id(id)
         .title_bar(false)
         .frame(window_frame(t, opacity))
         .default_pos(pos)
@@ -1806,6 +1809,7 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
             }
             body(app, ui);
         });
+    panel_layout::save(ctx, id);
     let s = app.overlay.win_mut(win);
     s.opacity = level;
     if pin {
