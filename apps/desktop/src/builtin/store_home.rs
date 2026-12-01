@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use store::{Item, Section};
 
 /// The personal shelves built from Steam's recommendations.
+#[derive(Clone, Copy)]
 pub(super) enum Picks<'a> {
     /// Asked for and still on the way.
     Pending,
@@ -58,16 +59,18 @@ pub(super) fn settle(shown: Option<HomeLayout>, front: &(Vec<Item>, Vec<Section>
         }
         return Some(layout);
     }
+    // The featured games are asked about first, so their ratings go out first.
+    let featured = featured(front, filter);
     let personal = match picks {
-        Picks::Pending if !waited_out => return None,
-        // Unrated picks wait like missing ones, then go below the featured rows.
-        Picks::Ready(picks) => match personal_shelves(picks, filter) {
-            None if !waited_out => return None,
-            personal => personal,
-        },
+        Picks::Ready(picks) => personal_shelves(picks, filter),
         Picks::Pending | Picks::Unavailable => None,
     };
-    let (spotlight, sections) = featured(front, filter)?;
+    // Missing or unrated picks are waited for, then go below the featured rows.
+    let picks_missing = matches!(picks, Picks::Pending) || (matches!(picks, Picks::Ready(_)) && personal.is_none());
+    if picks_missing && !waited_out {
+        return None;
+    }
+    let (spotlight, sections) = featured?;
     Some(compose(personal, spotlight, sections))
 }
 
@@ -204,6 +207,21 @@ mod tests {
         assert_eq!(ids(&shown.spotlight), [1, 2, 3]);
         let after = run(Some(shown), Picks::Ready(&picks), true, &owned, &all_safe).unwrap();
         assert_eq!(shelf_ids(&after), ["specials", "top_sellers", "you-ml", "you-friends"]);
+    }
+
+    #[test]
+    fn featured_games_are_rated_first_even_while_picks_are_on_the_way() {
+        let picks = picks();
+        for p in [Picks::Pending, Picks::Ready(&picks)] {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let mut rate = |id| {
+                asked.borrow_mut().push(id);
+                None
+            };
+            assert!(settle(None, &front(), p, false, &mut Filter { safe: &mut rate, owned: &HashSet::new() }).is_none());
+            let asked = asked.into_inner();
+            assert_eq!(asked.iter().take(9).copied().collect::<Vec<_>>(), [1, 2, 3, 10, 11, 12, 20, 21, 22]);
+        }
     }
 
     #[test]

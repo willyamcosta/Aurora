@@ -97,8 +97,7 @@ pub struct Store {
     /// Content descriptors per app, for the mature content filter.
     /// `None`: couldn't be fetched, so treated as hidden until the store reloads.
     ratings: Arc<Mutex<HashMap<AppId, Option<Vec<u32>>>>>,
-    ratings_pending: Vec<AppId>,
-    ratings_busy: Arc<Mutex<bool>>,
+    rating_queue: Arc<Mutex<ratings::RatingQueue>>,
     /// Descriptor ids the user chose to hide.
     hidden: std::collections::BTreeSet<u32>,
     /// Mature pages the user chose to view this session.
@@ -183,8 +182,7 @@ impl Store {
             tags_asked: None,
             locale: ("us".into(), "english".into()),
             ratings: Default::default(),
-            ratings_pending: Vec::new(),
-            ratings_busy: Default::default(),
+            rating_queue: Default::default(),
             hidden: [3, 4].into_iter().collect(),
             allowed: Default::default(),
             bar_query: String::new(),
@@ -391,17 +389,19 @@ impl Store {
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
     /// user's content preferences, `None` = not known yet (show a placeholder).
     fn safe(&mut self, id: AppId) -> Option<bool> {
-        content_rating(&self.ratings, &self.hidden, &mut self.ratings_pending, id)
+        content_rating(&self.ratings, &self.hidden, &self.rating_queue, id)
     }
 
     /// Fetch content descriptors for everything that asked this frame.
     fn flush_ratings(&mut self) {
-        if self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
-            return;
+        let batches = self.rating_queue.lock().unwrap().take_batches();
+        for ids in batches {
+            self.send_ratings(ids);
         }
-        *self.ratings_busy.lock().unwrap() = true;
-        let ids: Vec<AppId> = self.ratings_pending.drain(..).take(100).collect();
-        let (api, out, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ratings_busy.clone(), self.egui.clone());
+    }
+
+    fn send_ratings(&self, ids: Vec<AppId>) {
+        let (api, out, queue, ctx) = (self.api.clone(), self.ratings.clone(), self.rating_queue.clone(), self.egui.clone());
         self.rt.spawn(async move {
             let fetched = ratings::retried(ratings::RATINGS_RETRY, || api.browse(&ids)).await;
             let mut m = out.lock().unwrap();
@@ -422,7 +422,7 @@ impl Store {
                 }
             }
             drop(m);
-            *busy.lock().unwrap() = false;
+            queue.lock().unwrap().done(&ids);
             ctx.request_repaint();
         });
     }
@@ -578,7 +578,9 @@ impl Store {
         if self.allowed.contains(&id) || self.hidden.is_empty() {
             return Some(Ok(true));
         }
-        if let Some(classified) = self.shown(id) {
+        let classified = self.safe(id);
+        self.flush_ratings();
+        if let Some(classified) = classified {
             return Some(Ok(classified));
         }
         self.details_result(id).map(|result| result.map(|details| {
@@ -597,12 +599,12 @@ impl Store {
         self.details(id)
     }
 
-    /// `Some(true)` = fine to show, `Some(false)` = hidden by the mature
-    /// content settings, `None` = not known yet.
-    pub(crate) fn shown(&mut self, id: AppId) -> Option<bool> {
-        let r = self.safe(id);
+    /// [`Store::safe`] for every game shown together, asked for in one go
+    /// (in this order) so none waits behind a request for another.
+    pub(crate) fn shown_all(&mut self, ids: &[AppId]) -> HashMap<AppId, Option<bool>> {
+        let shown = ids.iter().map(|id| (*id, self.safe(*id))).collect();
         self.flush_ratings();
-        r
+        shown
     }
 }
 
@@ -863,15 +865,13 @@ fn view_key(v: &View) -> String {
 }
 
 /// [`Store::safe`] on separate fields, so it can run while others are borrowed.
-fn content_rating(ratings: &Mutex<HashMap<AppId, Option<Vec<u32>>>>, hidden: &std::collections::BTreeSet<u32>, pending: &mut Vec<AppId>, id: AppId) -> Option<bool> {
+fn content_rating(ratings: &Mutex<HashMap<AppId, Option<Vec<u32>>>>, hidden: &std::collections::BTreeSet<u32>, queue: &Mutex<ratings::RatingQueue>, id: AppId) -> Option<bool> {
     match ratings.lock().unwrap().get(&id) {
         Some(Some(ids)) => return Some(!ids.iter().any(|d| hidden.contains(d))),
         Some(None) => return Some(false),
         None => {}
     }
-    if !pending.contains(&id) {
-        pending.push(id);
-    }
+    queue.lock().unwrap().ask(id);
     None
 }
 
@@ -1035,8 +1035,8 @@ impl Store {
         if matches!(picks, home::Picks::Pending) && self.home_layout.is_none() && waited < PICKS_WAIT {
             self.egui.request_repaint_after(PICKS_WAIT.saturating_sub(waited));
         }
-        let (ratings, hidden, pending) = (&self.ratings, &self.hidden, &mut self.ratings_pending);
-        let mut safe = |id| content_rating(ratings, hidden, pending, id);
+        let (ratings, hidden, queue) = (&self.ratings, &self.hidden, &self.rating_queue);
+        let mut safe = |id| content_rating(ratings, hidden, queue, id);
         let mut filter = home::Filter { safe: &mut safe, owned: &self.owned };
         home::settle(self.home_layout.take(), front, picks, waited >= PICKS_WAIT, &mut filter)
     }
@@ -1313,7 +1313,7 @@ impl Store {
             Some(Ok(v)) if v.is_empty() => w::empty(ui, t, icons::SEARCH, t!("No results"), t!("Try a different name.")),
             Some(Ok(v)) => {
                 let v: Vec<_> = v.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-                if v.is_empty() && !self.ratings_pending.is_empty() {
+                if v.is_empty() && !self.rating_queue.lock().unwrap().is_idle() {
                     w::loading(ui, t, t!("Searching…"));
                 }
                 for item in &v {
@@ -2112,6 +2112,18 @@ mod tests {
         store.recs = Some((Default::default(), cards));
         assert!(store.sync_locale_to("de".into()));
         assert!(store.recs.is_none(), "cards priced in the old currency were kept");
+    }
+
+    #[test]
+    fn games_shown_together_are_rated_in_one_go() {
+        // Never driven: the ratings requests stay in flight, like a stalled service.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        let shown = store.shown_all(&[1, 2, 3]);
+        assert!(shown.values().all(Option::is_none));
+        assert!(store.shown_all(&[4]).values().all(Option::is_none));
+        let queue = store.rating_queue.lock().unwrap();
+        assert!((1..=4).all(|id| queue.in_flight(id)), "a game waited behind another game's request");
     }
 }
 

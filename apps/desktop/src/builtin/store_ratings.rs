@@ -1,6 +1,8 @@
 //! Bounded fetching of content ratings: the store waits for them before
 //! showing games, so a request that keeps failing or stalls must end.
 
+use model::AppId;
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::Future;
 use std::time::Duration;
@@ -16,6 +18,49 @@ pub(super) struct Retry {
 }
 
 pub(super) const RATINGS_RETRY: Retry = Retry { attempts: 3, timeout: Duration::from_secs(10), backoff: Duration::from_secs(1) };
+
+/// Games in one ratings request.
+const BATCH: usize = 100;
+
+/// Games waiting for a content rating: asked for this frame, or already
+/// in a request. Requests run side by side, so a stalled one holds up only
+/// its own games.
+#[derive(Default)]
+pub(super) struct RatingQueue {
+    asked: Vec<AppId>,
+    in_flight: HashSet<AppId>,
+}
+
+impl RatingQueue {
+    pub fn ask(&mut self, id: AppId) {
+        if !self.in_flight.contains(&id) && !self.asked.contains(&id) {
+            self.asked.push(id);
+        }
+    }
+
+    /// Everything asked for, in asking order, as requests to send now.
+    /// The games stay in flight until [`RatingQueue::done`].
+    pub fn take_batches(&mut self) -> Vec<Vec<AppId>> {
+        self.in_flight.extend(self.asked.iter().copied());
+        std::mem::take(&mut self.asked).chunks(BATCH).map(<[AppId]>::to_vec).collect()
+    }
+
+    pub fn done(&mut self, ids: &[AppId]) {
+        for id in ids {
+            self.in_flight.remove(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn in_flight(&self, id: AppId) -> bool {
+        self.in_flight.contains(&id)
+    }
+
+    /// No rating asked for or on the way.
+    pub fn is_idle(&self) -> bool {
+        self.asked.is_empty() && self.in_flight.is_empty()
+    }
+}
 
 /// Runs `attempt` until it succeeds or `retry` is used up; the last error is returned.
 pub(super) async fn retried<T, E: Display, Fut: Future<Output = Result<T, E>>>(retry: Retry, mut attempt: impl FnMut() -> Fut) -> Result<T, String> {
@@ -40,11 +85,37 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    #[test]
+    fn games_in_flight_are_not_asked_for_again() {
+        let mut q = RatingQueue::default();
+        q.ask(1);
+        q.ask(2);
+        assert_eq!(q.take_batches(), [vec![1, 2]]);
+        q.ask(1);
+        q.ask(3);
+        assert_eq!(q.take_batches(), [vec![3]], "a later frame sent 1 again, or 3 waited behind it");
+        q.done(&[1, 2]);
+        q.ask(1);
+        assert_eq!(q.take_batches(), [vec![1]]);
+    }
+
+    #[test]
+    fn many_games_go_out_in_batches_in_asking_order() {
+        let mut q = RatingQueue::default();
+        for id in (1..=250).rev() {
+            q.ask(id);
+        }
+        let batches = q.take_batches();
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [100, 100, 50]);
+        assert_eq!(batches[0][0], 250);
+        assert!(!q.is_idle());
+    }
+
     const QUICK: Retry = Retry { attempts: 3, timeout: Duration::from_millis(20), backoff: Duration::from_millis(1) };
 
     #[tokio::test]
     async fn a_stalled_request_gives_up() {
-        let r = tokio::time::timeout(Duration::from_secs(5), retried(QUICK, || std::future::pending::<Result<(), String>>())).await;
+        let r = tokio::time::timeout(Duration::from_secs(5), retried(QUICK, std::future::pending::<Result<(), String>>)).await;
         assert!(matches!(r, Ok(Err(_))), "still waiting after 5 s");
     }
 
