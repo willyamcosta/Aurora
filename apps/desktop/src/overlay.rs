@@ -75,6 +75,20 @@ struct ForegroundProbe {
     in_game: bool,
     game_window: Option<isize>,
     hypr_window: Option<(String, i64, String)>,
+    /// Aurora's own overlay window has focus: it sits on top of the game.
+    own_overlay: bool,
+}
+
+impl ForegroundProbe {
+    /// Hyprland focuses a newly mapped window, so the pinned-only overlay took
+    /// focus as it appeared; counting that as "game left" closed it again and
+    /// the two flipped every check (a blinking overlay).
+    fn game_front(&self, was_front: bool, foreground: isize) -> bool {
+        if self.own_overlay {
+            return was_front;
+        }
+        self.in_game && self.game_window.map_or(true, |window| window == foreground)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -300,6 +314,16 @@ impl Overlay {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn refocus_game(&self, rt: &tokio::runtime::Runtime) {
+        let Some(addr) = self.game_hypr_addr.clone() else { return };
+        rt.spawn_blocking(move || {
+            if let Err(err) = crate::hyprland::focus_game_keeping_overlay_top(&addr, None) {
+                tracing::warn!("Hyprland focus restore failed: {err}");
+            }
+        });
+    }
+
     /// Register Shift+Tab only while the game is the focused window (or the
     /// overlay is open, so Shift+Tab can close it).
     fn sync_hotkey(&mut self, game_dir: Option<&std::path::Path>, ctx: &egui::Context, rt: &tokio::runtime::Runtime) {
@@ -308,7 +332,12 @@ impl Overlay {
             if let Some(rx) = self.foreground_check.as_mut() {
                 match rx.try_recv() {
                     Ok(probe) => {
-                        self.game_front = probe.in_game && probe.game_window.map_or(true, |window| window == foreground_window());
+                        self.game_front = probe.game_front(self.game_front, foreground_window());
+                        #[cfg(target_os = "linux")]
+                        if probe.own_overlay && !self.open && self.game_front {
+                            // The click-through pinned panels took the keyboard as they appeared.
+                            self.refocus_game(rt);
+                        }
                         if let Some((addr, ws_id, ws_name)) = probe.hypr_window {
                             self.game_hypr_addr = Some(addr);
                             self.game_hypr_ws = Some((ws_id, ws_name));
@@ -627,24 +656,32 @@ fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
     let our_pid = std::process::id();
     if crate::hyprland::is_available() {
         if let Some(aw) = crate::hyprland::active_window() {
-            if aw.pid != our_pid && process_in(aw.pid, dir) {
-                return ForegroundProbe {
-                    in_game: true,
-                    game_window: None,
-                    hypr_window: Some((aw.address, aw.workspace_id, aw.workspace_name)),
-                };
-            }
-            return ForegroundProbe {
-                in_game: false,
-                game_window: None,
-                hypr_window: None,
-            };
+            return hypr_probe(aw, our_pid, dir);
         }
     }
     ForegroundProbe {
         in_game: foreground_is_in(dir),
         game_window: None,
         hypr_window: None,
+        own_overlay: false,
+    }
+}
+#[cfg(target_os = "linux")]
+fn hypr_probe(aw: crate::hyprland::ActiveWindow, our_pid: u32, dir: &std::path::Path) -> ForegroundProbe {
+    let own_overlay = aw.pid == our_pid && aw.title == overlay_title();
+    if aw.pid != our_pid && process_in(aw.pid, dir) {
+        return ForegroundProbe {
+            in_game: true,
+            game_window: None,
+            hypr_window: Some((aw.address, aw.workspace_id, aw.workspace_name)),
+            own_overlay: false,
+        };
+    }
+    ForegroundProbe {
+        in_game: false,
+        game_window: None,
+        hypr_window: None,
+        own_overlay,
     }
 }
 #[cfg(not(target_os = "linux"))]
@@ -655,6 +692,7 @@ fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
         in_game: game_window.is_some(),
         game_window,
         hypr_window: None,
+        own_overlay: false,
     }
 }
 
@@ -782,6 +820,38 @@ mod linux_tests {
     fn wine_paths_become_unix_paths() {
         assert_eq!(super::wine_to_unix(r"Z:\home\me\Games\Celeste\Celeste.exe"), "/home/me/Games/Celeste/Celeste.exe");
         assert_eq!(super::wine_to_unix("/usr/bin/foo"), "/usr/bin/foo");
+    }
+
+    fn active(pid: u32, title: &str) -> crate::hyprland::ActiveWindow {
+        crate::hyprland::ActiveWindow {
+            address: "0x1".into(),
+            pid,
+            title: title.into(),
+            class: String::new(),
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            monitor: 0,
+            fullscreen: 0,
+            fullscreen_client: 0,
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn own_overlay_window_focus_keeps_the_game_in_front() {
+        let me = std::process::id();
+        let dir = std::path::Path::new("/nonexistent-aurora-dir");
+        let probe = super::hypr_probe(active(me, &super::overlay_title()), me, dir);
+        assert!(probe.game_front(true, 0));
+        assert!(!probe.game_front(false, 0));
+    }
+
+    #[test]
+    fn other_windows_take_the_game_out_of_front() {
+        let me = std::process::id();
+        let dir = std::path::Path::new("/nonexistent-aurora-dir");
+        assert!(!super::hypr_probe(active(me, "Aurora"), me, dir).game_front(true, 0));
+        assert!(!super::hypr_probe(active(me + 1, "Browser"), me, dir).game_front(true, 0));
     }
 
     #[test]
@@ -954,6 +1024,11 @@ fn overlay_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("aurora-overlay")
 }
 
+/// The window overlay's title, which Hyprland reports for it.
+fn overlay_title() -> String {
+    format!("{} Overlay", i18n::BRAND)
+}
+
 fn keep_ticking(app: &mut SteamApp, ctx: &egui::Context) {
     // Without real windows the callback would run inside this frame, while
     // `app` is borrowed: the main window's frames have to do then.
@@ -1123,7 +1198,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     // the fallback overlay fills the screen without needing manual maximize.
     let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
     let mut builder = egui::ViewportBuilder::default()
-        .with_title(format!("{} Overlay", i18n::BRAND))
+        .with_title(overlay_title())
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()
@@ -1175,7 +1250,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                         .unwrap_or_else(|e| e.into_inner())
                         .placement_generation;
                     let game_addr = app.overlay.game_hypr_addr.clone();
-                    let overlay_title = format!("{} Overlay", i18n::BRAND);
+                    let overlay_title = overlay_title();
                     let our_pid = std::process::id();
                     app._rt.spawn_blocking(move || {
                         for attempt in 0..16 {
