@@ -1329,10 +1329,8 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         // is, moving everything after them under the cursor: wait for all.
         None => store_skeleton(ui, f, &mut y),
         Some(Ok((_, shown))) if !ratings_known(&shown) => store_skeleton(ui, f, &mut y),
-        Some(Err(e)) => {
-            empty(bp, ui, f, y, icons::WARNING, t!("The store couldn't load"), &i18n::tr_dyn(&e), None);
-            y += 400.0 * s;
-        }
+        Some(Err(e)) => store_error(bp, ui, f, &mut y, &i18n::tr_dyn(&e)),
+        Some(Ok((front, shown))) if store_tab_empty(&front.0, &front.1, &shown) => store_error(bp, ui, f, &mut y, t!("Connection error")),
         Some(Ok((front, shown))) => {
             let (featured, sections) = &*front;
             let ok = |id: &AppId| shown.get(id).copied().flatten() != Some(false);
@@ -1366,6 +1364,14 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     y - top + 20.0 * s
 }
 
+/// Nothing to show: say why and offer to load the store again.
+fn store_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, body: &str) {
+    if empty(bp, ui, f, *y, icons::WARNING, t!("The store couldn't load"), body, Some((icons::REFRESH, t!("Try again")))) == Some(true) {
+        with_store(f.app, f.actions, |store, _| store.reload_front());
+    }
+    *y += 400.0 * f.s;
+}
+
 fn store_skeleton(ui: &mut Ui, f: &mut Frame, y: &mut f32) {
     let s = f.s;
     heading(ui, f, y, t!("Featured"));
@@ -1378,6 +1384,13 @@ fn store_skeleton(ui: &mut Ui, f: &mut Frame, y: &mut f32) {
 
 fn ratings_known(shown: &std::collections::HashMap<AppId, Option<bool>>) -> bool {
     shown.values().all(Option::is_some)
+}
+
+/// Every game the tab would show is hidden (by the content filter, or
+/// because its rating couldn't be fetched).
+fn store_tab_empty(featured: &[store::Item], sections: &[store::Section], shown: &std::collections::HashMap<AppId, Option<bool>>) -> bool {
+    let ok = |i: &store::Item| shown.get(&i.app_id).copied().flatten() != Some(false);
+    !featured.iter().any(ok) && !sections.iter().filter(|s| !s.items.is_empty()).take(6).any(|s| s.items.iter().any(ok))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2645,5 +2658,18 @@ mod store_tab_tests {
         assert!(!ratings_known(&shown));
         shown.insert(11, Some(true));
         assert!(ratings_known(&shown));
+    }
+
+    /// Once ratings stop failing or stalling they count as hidden; a tab left
+    /// with nothing must say so rather than stay blank.
+    #[test]
+    fn store_tab_with_every_game_hidden_is_empty() {
+        let item = |app_id| store::Item { app_id, name: String::new(), header: String::new(), large: None, price: Default::default(), windows: true };
+        let featured = vec![item(1)];
+        let sections = vec![store::Section { id: "specials".into(), title: String::new(), items: vec![item(2)] }];
+        let mut shown: std::collections::HashMap<AppId, Option<bool>> = [(1, Some(false)), (2, Some(false))].into_iter().collect();
+        assert!(store_tab_empty(&featured, &sections, &shown));
+        shown.insert(2, Some(true));
+        assert!(!store_tab_empty(&featured, &sections, &shown));
     }
 }
