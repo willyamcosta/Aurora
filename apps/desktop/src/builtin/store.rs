@@ -274,6 +274,12 @@ impl Store {
     }
 
     pub(crate) fn retry_details(&mut self, id: AppId) {
+        {
+            let mut ratings = self.ratings.lock().unwrap();
+            if matches!(ratings.get(&id), Some(None)) {
+                ratings.remove(&id);
+            }
+        }
         let api = self.api.clone();
         let slot = self.fetch(async move { api.refresh_details(id).await.map(Arc::new) });
         self.details.insert(id, slot);
@@ -596,15 +602,18 @@ impl Store {
         }
         let rating = self.rating(id);
         self.flush_ratings();
-        match rating {
-            ratings::Rating::Show => return Some(Ok(true)),
-            ratings::Rating::Filtered => return Some(Ok(false)),
-            // Not rated (yet): the store page's own descriptors decide.
-            ratings::Rating::Unknown | ratings::Rating::Failed => {}
+        let details = self.details_result(id);
+        let descriptors = match &details {
+            Some(Ok(d)) => Some(d.content_descriptors.as_deref()),
+            _ => None,
+        };
+        match ratings::page_access(rating, descriptors, &self.hidden) {
+            ratings::PageAccess::Allow => Some(Ok(true)),
+            ratings::PageAccess::Gate => Some(Ok(false)),
+            ratings::PageAccess::Wait => details.and_then(Result::err).map(Err),
+            // Retrying the page (`retry_details`) asks for the rating again too.
+            ratings::PageAccess::Unrated => Some(Err("Connection error".into())),
         }
-        self.details_result(id).map(|result| result.map(|details| {
-            !details.content_descriptors.iter().any(|descriptor| self.hidden.contains(descriptor))
-        }))
     }
 
     pub(crate) fn allow_big_picture_page(&mut self, id: AppId) {
@@ -2082,7 +2091,7 @@ impl Store {
         match self.safe(id) {
             Some(ok) => !ok,
             // Until we know, use the details call if it has already answered.
-            None => self.details(id).is_some_and(|d| d.content_descriptors.iter().any(|x| self.hidden.contains(x))),
+            None => self.details(id).is_some_and(|d| d.content_descriptors.iter().flatten().any(|x| self.hidden.contains(x))),
         }
     }
 

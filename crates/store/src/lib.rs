@@ -107,7 +107,8 @@ pub struct Details {
     pub website: Option<String>,
     /// Steam content descriptor ids (1 = some nudity, 2 = violence/gore,
     /// 3 = adult-only sexual content, 4 = frequent nudity, 5 = mature).
-    pub content_descriptors: Vec<u32>,
+    /// `None` when Steam didn't say: not the same as a game with none.
+    pub content_descriptors: Option<Vec<u32>>,
     pub content_notes: Option<String>,
     /// Package to add to the cart (the default purchase option).
     pub package_id: Option<u32>,
@@ -341,7 +342,7 @@ impl StoreClient {
             platforms: d.platforms.map(|p| (p.windows, p.mac, p.linux)).unwrap_or((true, false, false)),
             languages: html::text(&d.supported_languages),
             website: d.website.and_then(|w| html::valid_http_url(&w)),
-            content_descriptors: d.content_descriptors.as_ref().map(|c| c.ids.clone()).unwrap_or_default(),
+            content_descriptors: descriptor_ids(d.content_descriptors.as_ref()),
             content_notes: d.content_descriptors.and_then(|c| c.notes).filter(|n| !n.is_empty()),
             package_id: d
                 .package_groups
@@ -537,9 +538,13 @@ struct RawSub {
 
 #[derive(Deserialize)]
 struct RawDescriptors {
-    #[serde(default)]
-    ids: Vec<u32>,
+    ids: Option<Vec<u32>>,
     notes: Option<String>,
+}
+
+/// The descriptor ids Steam gave, or `None` if it gave none at all.
+fn descriptor_ids(raw: Option<&RawDescriptors>) -> Option<Vec<u32>> {
+    raw?.ids.clone()
 }
 
 #[derive(Deserialize)]
@@ -581,6 +586,15 @@ struct RawRecs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_content_descriptors_are_not_taken_for_none() {
+        let parse = |json: &str| super::descriptor_ids(serde_json::from_str::<Option<super::RawDescriptors>>(json).unwrap().as_ref());
+        assert_eq!(parse(r#"{"ids":[1,5],"notes":"Blood"}"#), Some(vec![1, 5]));
+        assert_eq!(parse(r#"{"ids":[],"notes":null}"#), Some(vec![]));
+        assert_eq!(parse(r#"{"notes":null}"#), None);
+        assert_eq!(parse("null"), None);
+    }
+
     #[test]
     fn discount_math() {
         assert_eq!(super::discount(2000, 1000), 50);

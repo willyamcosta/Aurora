@@ -2,7 +2,7 @@
 //! showing games, so a request that keeps failing or stalls must end.
 
 use model::AppId;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::time::Duration;
@@ -39,6 +39,32 @@ impl Rating {
             Rating::Show => Some(true),
             Rating::Filtered | Rating::Failed => Some(false),
         }
+    }
+}
+
+/// Whether a game's store page may be shown, art included.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PageAccess {
+    Allow,
+    /// Behind the mature content notice.
+    Gate,
+    /// Not known yet: keep a placeholder.
+    Wait,
+    /// Neither the rating nor the page said: keep a placeholder and offer a retry.
+    Unrated,
+}
+
+/// `descriptors`: `None` while the page loads, then what it says (`None` if
+/// it gave none, which is not the same as a game with none).
+pub(super) fn page_access(rating: Rating, descriptors: Option<Option<&[u32]>>, hidden: &BTreeSet<u32>) -> PageAccess {
+    match (rating, descriptors) {
+        (Rating::Show, _) => PageAccess::Allow,
+        (Rating::Filtered, _) => PageAccess::Gate,
+        (_, None) => PageAccess::Wait,
+        (_, Some(Some(ids))) if ids.iter().any(|d| hidden.contains(d)) => PageAccess::Gate,
+        (_, Some(Some(_))) => PageAccess::Allow,
+        (Rating::Failed, Some(None)) => PageAccess::Unrated,
+        (_, Some(None)) => PageAccess::Wait,
     }
 }
 
@@ -107,6 +133,22 @@ pub(super) async fn retried<T, E: Display, Fut: Future<Output = Result<T, E>>>(r
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_page_that_cant_be_checked_stays_gated() {
+        let hidden = BTreeSet::from([3, 4]);
+        let mature: &[u32] = &[4];
+        let clean: &[u32] = &[];
+        for rating in [Rating::Unknown, Rating::Failed] {
+            assert_eq!(page_access(rating, None, &hidden), PageAccess::Wait);
+            assert_eq!(page_access(rating, Some(Some(mature)), &hidden), PageAccess::Gate);
+            assert_eq!(page_access(rating, Some(Some(clean)), &hidden), PageAccess::Allow);
+        }
+        assert_eq!(page_access(Rating::Unknown, Some(None), &hidden), PageAccess::Wait);
+        assert_eq!(page_access(Rating::Failed, Some(None), &hidden), PageAccess::Unrated, "an unrated page was let through");
+        assert_eq!(page_access(Rating::Show, Some(None), &hidden), PageAccess::Allow);
+        assert_eq!(page_access(Rating::Filtered, Some(Some(clean)), &hidden), PageAccess::Gate);
+    }
 
     #[test]
     fn games_in_flight_are_not_asked_for_again() {
