@@ -385,7 +385,27 @@ impl Overlay {
             self.game_window = foreground_window();
             repaint_fallback(ctx);
         }
-        let want = fallback && self.enabled && ((self.open && !self.suspended && !self.away) || self.game_front);
+        let want = fallback && self.enabled && wants_hotkey(&self.hotkey_focus());
+        self.grab_hotkey(want);
+    }
+
+    fn hotkey_focus(&self) -> HotkeyFocus {
+        HotkeyFocus { open: self.open, suspended: self.suspended, away: self.away, game_front: self.game_front }
+    }
+
+    /// Focus moved to another monitor while the overlay stays open.
+    fn go_away(&mut self) {
+        let mut focus = self.hotkey_focus();
+        focus.go_away(&self.pressed);
+        self.away = focus.away;
+        self.game_front = focus.game_front;
+        // Only a check started from here on may say the game is in front again.
+        self.foreground_check = None;
+        self.checked = None;
+        self.grab_hotkey(false);
+    }
+
+    fn grab_hotkey(&mut self, want: bool) {
         let Some(m) = &self.manager else { return };
         if want && !self.registered {
             self.registered = m.register(self.hotkey).map_err(|e| tracing::warn!("Shift+Tab: {e}")).is_ok();
@@ -520,7 +540,7 @@ impl Overlay {
                 match focus_loss(foreground_window(), self.game_window, self.had_focus, self.away, || focus_place(game_ws)) {
                     FocusLoss::Ignore => return false,
                     FocusLoss::StayOpen => {
-                        self.away = true;
+                        self.go_away();
                         return false;
                     }
                     FocusLoss::Suspend => {}
@@ -602,6 +622,54 @@ impl Overlay {
             let s = self.win(*w);
             s.open && s.pinned && (*w != Win::Chat || self.chat_with.is_some())
         })
+    }
+}
+
+/// What decides whether the window overlay grabs Shift+Tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HotkeyFocus {
+    open: bool,
+    suspended: bool,
+    away: bool,
+    game_front: bool,
+}
+
+impl HotkeyFocus {
+    /// A `game_front` from before is stale (focus is on another monitor now),
+    /// and a Shift+Tab queued meanwhile was meant for whatever has focus.
+    fn go_away(&mut self, pressed: &AtomicBool) {
+        self.away = true;
+        self.game_front = false;
+        pressed.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Shift+Tab is grabbed while the game is in front, or while the overlay is
+/// open and has focus (so Shift+Tab can close it).
+fn wants_hotkey(f: &HotkeyFocus) -> bool {
+    (f.open && !f.suspended && !f.away) || f.game_front
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::{HotkeyFocus, wants_hotkey};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn going_away_releases_shift_tab_until_focus_is_confirmed_again() {
+        // The game was in front before the overlay opened; then focus moved
+        // to an app on another monitor, whose Shift+Tab must not be taken.
+        let mut f = HotkeyFocus { open: true, suspended: false, away: false, game_front: true };
+        let pressed = AtomicBool::new(true);
+        f.go_away(&pressed);
+        assert!(!wants_hotkey(&f));
+        assert!(!pressed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn open_focused_overlay_or_game_in_front_grabs_shift_tab() {
+        assert!(wants_hotkey(&HotkeyFocus { open: true, suspended: false, away: false, game_front: false }));
+        assert!(wants_hotkey(&HotkeyFocus { open: false, suspended: false, away: false, game_front: true }));
     }
 }
 
