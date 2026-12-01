@@ -144,6 +144,8 @@ pub struct Overlay {
     /// The open overlay lost focus to another monitor or workspace: it stays
     /// up over the game, but Shift+Tab is left to whatever has focus.
     away: bool,
+    /// Where focus is, asked off the UI thread while the overlay is unfocused.
+    focus_probe: FocusPlaceProbe,
     /// The window that had focus when the overlay opened (the game), so it
     /// gets focus back when the overlay closes.
     game_window: isize,
@@ -248,6 +250,7 @@ impl Overlay {
             focused: false,
             had_focus: false,
             away: false,
+            focus_probe: FocusPlaceProbe::default(),
             game_window: 0,
             passthrough: None,
             fallback_vp_active: false,
@@ -393,6 +396,7 @@ impl Overlay {
             self.focused = false;
             self.had_focus = false;
             self.away = false;
+            self.focus_probe.cancel();
             self.game_window = foreground_window();
             repaint_fallback(ctx);
         }
@@ -449,6 +453,7 @@ impl Overlay {
         self.open = false;
         self.suspended = false;
         self.away = false;
+        self.focus_probe.cancel();
         self.fps = None;
         self.screenshots.clear();
         self.screenshots_dirty = true;
@@ -497,6 +502,7 @@ impl Overlay {
             self.focused = false;
             self.had_focus = false;
             self.away = false;
+            self.focus_probe.cancel();
             self.hypr_placed = false;
             self.game_window = foreground_window();
             #[cfg(target_os = "linux")]
@@ -514,6 +520,7 @@ impl Overlay {
     fn close(&mut self) {
         self.open = false;
         self.away = false;
+        self.focus_probe.cancel();
         self.hypr_placed = false;
         let suspended = std::mem::take(&mut self.suspended);
         // Give the keyboard back to the game and keep any pinned windows above it.
@@ -538,7 +545,29 @@ impl Overlay {
         }
     }
 
-    fn lost_window_focus(&mut self, ctx: &egui::Context) -> bool {
+    #[cfg(target_os = "linux")]
+    fn focus_place(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Runtime) -> FocusPlace {
+        let Some(game_ws) = self.game_hypr_ws.as_ref().map(|(id, _)| *id) else { return FocusPlace::NoWorkspaceInfo };
+        if !crate::hyprland::is_available() {
+            return FocusPlace::NoWorkspaceInfo;
+        }
+        let game_addr = self.game_hypr_addr.clone();
+        let ctx = ctx.clone();
+        self.focus_probe.poll(|tx| {
+            rt.spawn_blocking(move || {
+                let place = hypr_focus_place(crate::hyprland::query_active_window(), Some(game_ws), game_addr.as_deref());
+                if tx.send(place).is_ok() {
+                    ctx.request_repaint_of(overlay_viewport());
+                }
+            });
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn focus_place(&mut self, _: &egui::Context, _: &tokio::runtime::Runtime) -> FocusPlace {
+        FocusPlace::NoWorkspaceInfo
+    }
+
+    fn lost_window_focus(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Runtime) -> bool {
         if !self.open || self.game.is_none() {
             return false;
         }
@@ -546,11 +575,12 @@ impl Overlay {
             Some(true) => {
                 self.had_focus = true;
                 self.away = false;
+                self.focus_probe.cancel();
                 false
             }
             Some(false) => {
-                let game_ws = self.game_hypr_ws.as_ref().map(|(id, _)| *id);
-                match focus_loss(foreground_window(), self.game_window, self.had_focus, self.away, || focus_place(game_ws)) {
+                let (game_window, had_focus, away) = (self.game_window, self.had_focus, self.away);
+                match focus_loss(foreground_window(), game_window, had_focus, away, || self.focus_place(ctx, rt)) {
                     FocusLoss::Ignore => return false,
                     FocusLoss::StayOpen => {
                         self.go_away();
@@ -706,6 +736,10 @@ enum FocusPlace {
     /// Another monitor, or another workspace on the game's monitor.
     OffGameWorkspace,
     OnGameWorkspace,
+    /// The game itself (e.g. a native Wayland game, which has no X11 window id).
+    GameWindow,
+    /// Asked Hyprland, no answer yet.
+    Pending,
 }
 
 /// `away`: the overlay already stays open with focus elsewhere.
@@ -724,33 +758,75 @@ fn focus_loss(foreground: isize, game_window: isize, had_focus: bool, away: bool
     match place() {
         FocusPlace::OffGameWorkspace if away => FocusLoss::Ignore,
         FocusPlace::OffGameWorkspace => FocusLoss::StayOpen,
-        FocusPlace::QueryFailed => FocusLoss::Ignore,
+        FocusPlace::QueryFailed | FocusPlace::Pending | FocusPlace::GameWindow => FocusLoss::Ignore,
         FocusPlace::NoWorkspaceInfo | FocusPlace::OnGameWorkspace => FocusLoss::Suspend,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn hypr_focus_place(reply: Result<Option<crate::hyprland::ActiveWindow>, String>, game_ws: Option<i64>) -> FocusPlace {
+fn hypr_focus_place(reply: Result<Option<crate::hyprland::ActiveWindow>, String>, game_ws: Option<i64>, game_addr: Option<&str>) -> FocusPlace {
     let Some(game_ws) = game_ws else { return FocusPlace::NoWorkspaceInfo };
     match reply {
         Err(_) => FocusPlace::QueryFailed,
+        Ok(Some(aw)) if game_addr == Some(aw.address.as_str()) => FocusPlace::GameWindow,
         Ok(Some(aw)) if aw.workspace_id == game_ws => FocusPlace::OnGameWorkspace,
         Ok(_) => FocusPlace::OffGameWorkspace,
     }
 }
 
-#[cfg(target_os = "linux")]
-fn focus_place(game_ws: Option<i64>) -> FocusPlace {
-    if !crate::hyprland::is_available() {
-        return FocusPlace::NoWorkspaceInfo;
-    }
-    hypr_focus_place(crate::hyprland::query_active_window(), game_ws)
-}
-#[cfg(not(target_os = "linux"))]
-fn focus_place(_: Option<i64>) -> FocusPlace {
-    FocusPlace::NoWorkspaceInfo
+/// Asks where focus is off the UI thread (a stalled Hyprland socket would
+/// freeze the overlay), one question at a time.
+#[derive(Default)]
+struct FocusPlaceProbe {
+    pending: Option<tokio::sync::oneshot::Receiver<FocusPlace>>,
 }
 
+impl FocusPlaceProbe {
+    /// The answer to the question out, once it's back; otherwise `Pending`,
+    /// asking with `ask` if no question is out.
+    fn poll(&mut self, ask: impl FnOnce(tokio::sync::oneshot::Sender<FocusPlace>)) -> FocusPlace {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if let Some(rx) = self.pending.as_mut() {
+            let place = match rx.try_recv() {
+                Ok(place) => place,
+                Err(TryRecvError::Empty) => return FocusPlace::Pending,
+                Err(TryRecvError::Closed) => FocusPlace::QueryFailed,
+            };
+            self.pending = None;
+            return place;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending = Some(rx);
+        ask(tx);
+        FocusPlace::Pending
+    }
+
+    fn cancel(&mut self) {
+        self.pending = None;
+    }
+}
+
+#[cfg(test)]
+mod focus_probe_tests {
+    use super::{FocusPlace, FocusPlaceProbe};
+
+    #[test]
+    fn a_slow_answer_never_blocks_and_is_asked_only_once() {
+        let mut probe = FocusPlaceProbe::default();
+        let mut out = None;
+        assert_eq!(probe.poll(|tx| out = Some(tx)), FocusPlace::Pending);
+        assert_eq!(probe.poll(|_| panic!("asked twice")), FocusPlace::Pending);
+        out.take().unwrap().send(FocusPlace::OffGameWorkspace).unwrap();
+        assert_eq!(probe.poll(|_| panic!("asked again before reading")), FocusPlace::OffGameWorkspace);
+    }
+
+    #[test]
+    fn a_dropped_question_is_a_failed_query() {
+        let mut probe = FocusPlaceProbe::default();
+        assert_eq!(probe.poll(drop), FocusPlace::Pending);
+        assert_eq!(probe.poll(|_| panic!("asked twice")), FocusPlace::QueryFailed);
+    }
+}
 #[cfg(test)]
 mod focus_loss_tests {
     use super::{FocusLoss, FocusPlace, focus_loss};
@@ -786,9 +862,36 @@ mod focus_loss_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn hyprland_query_failure_is_not_a_workspace_change() {
-        let failed = super::hypr_focus_place(Err("socket closed".into()), Some(1));
+        let failed = super::hypr_focus_place(Err("socket closed".into()), Some(1), None);
         assert_eq!(failed, FocusPlace::QueryFailed);
-        assert_eq!(super::hypr_focus_place(Ok(None), Some(1)), FocusPlace::OffGameWorkspace);
+        assert_eq!(super::hypr_focus_place(Ok(None), Some(1), None), FocusPlace::OffGameWorkspace);
+    }
+
+    #[test]
+    fn focus_back_on_a_wayland_game_or_not_known_yet_changes_nothing() {
+        // A native Wayland game has no X11 window id to compare with.
+        assert_eq!(focus_loss(0, 0, true, true, || FocusPlace::GameWindow), FocusLoss::Ignore);
+        assert_eq!(focus_loss(0, GAME, true, false, || FocusPlace::Pending), FocusLoss::Ignore);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_games_own_hyprland_window_is_the_game() {
+        let game = crate::hyprland::ActiveWindow {
+            address: "0xgame".into(),
+            pid: 1,
+            title: "Game".into(),
+            class: String::new(),
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            monitor: 0,
+            fullscreen: 0,
+            fullscreen_client: 0,
+            pinned: false,
+        };
+        let other = crate::hyprland::ActiveWindow { address: "0xother".into(), ..game.clone() };
+        assert_eq!(super::hypr_focus_place(Ok(Some(game)), Some(1), Some("0xgame")), FocusPlace::GameWindow);
+        assert_eq!(super::hypr_focus_place(Ok(Some(other)), Some(1), Some("0xgame")), FocusPlace::OnGameWorkspace);
     }
 
     #[test]
@@ -1448,7 +1551,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         let ptr = AppPtr(app);
         ctx.show_viewport_deferred(viewport, builder, move |ui, _class| {
             let app = unsafe { &mut *ptr.get() };
-            if app.overlay.suspended || app.overlay.lost_window_focus(ui.ctx()) {
+            if app.overlay.suspended || app.overlay.lost_window_focus(ui.ctx(), &app._rt) {
                 app.overlay.pressed.store(false, Ordering::Relaxed);
                 return;
             }
