@@ -597,19 +597,59 @@ mod linux_fonts {
         })
     }
 
+    fn regional_family(family: &str, lang: &str) -> bool {
+        let name = family.to_ascii_lowercase();
+        let tags: &[&str] = match lang {
+            "ja" => &["jp", "j"],
+            "zh-cn" => &["sc", "cn"],
+            "zh-tw" => &["tc", "tw", "hk"],
+            "ko" => &["kr", "k"],
+            _ => return false,
+        };
+        let stem = name.strip_prefix("noto sans cjk ")
+            .or_else(|| name.strip_prefix("noto serif cjk "))
+            .or_else(|| name.strip_prefix("noto sans "))
+            .or_else(|| name.strip_prefix("noto serif "))
+            .or_else(|| name.strip_prefix("source han sans "))
+            .or_else(|| name.strip_prefix("source han serif "));
+        stem.is_some_and(|suffix| tags.iter().any(|tag| suffix == *tag || suffix.starts_with(&format!("{tag} "))))
+    }
+
+    /// Pick a covering face with the requested CJK region, retaining fontconfig
+    /// order when no regional family is available.
+    pub fn first_covering(sorted: &str, lang: &str) -> Option<DiscoveredFont> {
+        let mut first = None;
+        for line in sorted.lines() {
+            let Some((font, langs)) = line.rsplit_once('\t') else { continue };
+            if !langs.split('|').any(|l| l == lang) { continue; }
+            let Some(candidate) = parse_fc_match_line(font, None, false) else { continue };
+            let family = font.rsplit_once('\t').map(|(_, name)| name).unwrap_or_default();
+            if regional_family(family, lang) { return Some(candidate); }
+            if first.is_none() { first = Some(candidate); }
+        }
+        first
+    }
+
+    pub(super) fn prioritized_languages(locale: Option<&str>) -> Vec<&'static str> {
+        let mut languages = vec!["zh-cn", "zh-tw", "ja", "ko", "ar", "th", "hi", "he"];
+        let preferred = locale.and_then(|value| {
+            let value = value.to_ascii_lowercase();
+            if value.starts_with("ja") { Some("ja") }
+            else if value.starts_with("ko") { Some("ko") }
+            else if value.starts_with("zh_tw") || value.starts_with("zh-tw") || value.starts_with("zh_hk") || value.starts_with("zh-hk") { Some("zh-tw") }
+            else if value.starts_with("zh") { Some("zh-cn") }
+            else { None }
+        });
+        if let Some(language) = preferred {
+            languages.retain(|item| *item != language);
+            languages.insert(0, language);
+        }
+        languages
+    }
+
     fn query_fc_match() -> Vec<DiscoveredFont> {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        const LANG_QUERIES: &[&str] = &[
-            "sans-serif:lang=zh-cn",
-            "sans-serif:lang=zh-tw",
-            "sans-serif:lang=ja",
-            "sans-serif:lang=ko",
-            "sans-serif:lang=ar",
-            "sans-serif:lang=th",
-            "sans-serif:lang=hi",
-            "sans-serif:lang=he",
-        ];
         const FAMILY_QUERIES: &[(&str, &[&str], bool)] = &[
             ("DejaVu Sans", &["dejavu sans"], false),
             ("Noto Sans Symbols", &["noto sans symbols"], false),
@@ -618,13 +658,13 @@ mod linux_fonts {
         ];
 
         let missing = AtomicBool::new(false);
-        let run = |pattern: &str| -> Option<String> {
+        let cjk_faces = std::sync::OnceLock::<Option<String>>::new();
+        let languages = prioritized_languages(sys_locale::get_locale().as_deref());
+        let run = |args: &[&str]| -> Option<String> {
             if missing.load(Ordering::Relaxed) {
                 return None;
             }
-            match Command::new("fc-match")
-                .args(["-f", "%{file}\t%{index}\t%{family}\n", pattern])
-                .output()
+            match Command::new("fc-match").args(args).output()
             {
                 Ok(out) if out.status.success() => String::from_utf8(out.stdout).ok(),
                 Ok(_) => None,
@@ -645,12 +685,23 @@ mod linux_fonts {
             Ready(Option<DiscoveredFont>),
         }
         let mut results: Vec<Option<DiscoveredFont>> = std::thread::scope(|s| {
-            let mut slots = Vec::with_capacity(LANG_QUERIES.len() + FAMILY_QUERIES.len());
-            for &q in LANG_QUERIES {
+            let mut slots = Vec::with_capacity(languages.len() + FAMILY_QUERIES.len());
+            for &lang in &languages {
+                let cjk_faces = &cjk_faces;
                 let job = move || {
-                    let stdout = run(q)?;
-                    let line = stdout.lines().next()?;
-                    parse_fc_match_line(line, None, false)
+                    let pattern = format!("sans-serif:lang={lang}");
+                    let format = "%{file}\t%{index}\t%{family}\t%{lang}\n";
+                    if matches!(lang, "ja" | "zh-cn" | "zh-tw" | "ko") {
+                        let all = cjk_faces.get_or_init(|| run(&["-a", "-f", format, "sans-serif:lang=ja"]));
+                        if let Some(font) = all.as_deref().and_then(|stdout| first_covering(stdout, lang)) {
+                            return Some(font);
+                        }
+                    }
+                    if let Some(font) = run(&["-s", "-f", format, &pattern]).and_then(|stdout| first_covering(&stdout, lang)) {
+                        return Some(font);
+                    }
+                    // -s can prune the only font Aurora can load; keep the complete list as a fallback.
+                    run(&["-a", "-f", format, &pattern]).and_then(|stdout| first_covering(&stdout, lang))
                 };
                 match std::thread::Builder::new().name("aurora-fc-match".into()).spawn_scoped(s, job) {
                     Ok(h) => slots.push(Slot::Pending(h)),
@@ -659,7 +710,7 @@ mod linux_fonts {
             }
             for &(pattern, expected, is_emoji) in FAMILY_QUERIES {
                 let job = move || {
-                    let stdout = run(pattern)?;
+                    let stdout = run(&["-f", "%{file}\t%{index}\t%{family}\n", pattern])?;
                     let line = stdout.lines().next()?;
                     parse_fc_match_line(line, Some(expected), is_emoji)
                 };
@@ -682,7 +733,7 @@ mod linux_fonts {
     fn is_font_ext(path: &Path) -> bool {
         matches!(
             path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
-            Some("ttf" | "otf" | "ttc")
+            Some("ttf" | "otf" | "ttc" | "otc")
         )
     }
 
@@ -837,7 +888,7 @@ mod linux_fonts {
                 continue;
             }
             let key = std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone());
-            if !seen.insert(key) {
+            if !seen.insert((key, f.index)) {
                 continue;
             }
             if f.is_emoji {
@@ -1019,6 +1070,7 @@ pub fn install_fonts_for_theme(
 mod tests {
     use super::*;
 
+
     #[test]
     fn only_dark_metro_uses_white_links() {
         let mut metro = Theme { name: "Metro".into(), dark: true, ..Theme::default() };
@@ -1046,6 +1098,58 @@ mod tests {
         assert!(valid_font_header(&ttc, 0));
         assert!(valid_font_header(&ttc, 1));
         assert!(!valid_font_header(&ttc, 2));
+    }
+
+    /// A default sans-serif without CJK glyphs must not be taken as the CJK fallback.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn language_fallback_is_a_font_that_covers_the_language() {
+        let sorted = "/fonts/Display-Regular.otf\t0\tSome Display\taa|en|fr\n\
+                      /fonts/Sans.ttf\t0\tSome Sans\ten|ru\n\
+                      /fonts/SansCJK.ttc\t1\tSome Sans CJK KR\tja|ko|zh-cn|zh-tw\n";
+        let cjk = linux_fonts::first_covering(sorted, "ja").expect("a covering font");
+        assert_eq!((cjk.path.as_path(), cjk.index), (std::path::Path::new("/fonts/SansCJK.ttc"), 1));
+        assert!(linux_fonts::first_covering(sorted, "th").is_none(), "nothing covers Thai");
+        let bitmap_first = "/fonts/cjk.pcf.gz\t0\tBitmap CJK\tja\n/fonts/CJK.otc\t2\tSome CJK\tja|ko\n";
+        let cjk = linux_fonts::first_covering(bitmap_first, "ja").expect("skips fonts it can't load");
+        assert_eq!((cjk.path.as_path(), cjk.index), (std::path::Path::new("/fonts/CJK.otc"), 2));
+        assert!(linux_fonts::first_covering("/fonts/Sans.ttf\t0\tSome Sans\t\n", "ja").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cjk_fallback_prefers_matching_regional_face() {
+        let sorted = "/fonts/CJK.ttc\t1\tNoto Sans CJK KR\tja|ko|zh-cn|zh-tw\n\
+                      /fonts/CJK.ttc\t0\tNoto Sans CJK JP\tja|ko|zh-cn|zh-tw\n\
+                      /fonts/CJK.ttc\t2\tNoto Sans CJK SC\tja|ko|zh-cn|zh-tw\n\
+                      /fonts/CJK.ttc\t3\tNoto Sans CJK TC\tja|ko|zh-cn|zh-tw\n";
+        for (lang, index) in [("ja", 0), ("zh-cn", 2), ("zh-tw", 3), ("ko", 1)] {
+            assert_eq!(linux_fonts::first_covering(sorted, lang).unwrap().index, index, "{lang}");
+        }
+        let source_han = "/fonts/K.otf\t0\tSource Han Sans K\tja|ko\n/fonts/J.otf\t0\tSource Han Sans J\tja|ko\n";
+        assert_eq!(linux_fonts::first_covering(source_han, "ja").unwrap().path, std::path::Path::new("/fonts/J.otf"));
+        assert_eq!(linux_fonts::first_covering(source_han, "ko").unwrap().path, std::path::Path::new("/fonts/K.otf"));
+        let untagged = "/fonts/A.otf\t0\tGeneric One\tja\n/fonts/B.otf\t0\tGeneric Two\tja\n";
+        assert_eq!(linux_fonts::first_covering(untagged, "ja").unwrap().path, std::path::Path::new("/fonts/A.otf"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cjk_locale_places_its_face_first_in_egui_fallbacks() {
+        for (locale, language) in [("ja_JP.UTF-8", "ja"), ("ko_KR", "ko"), ("zh_CN", "zh-cn"), ("zh_TW", "zh-tw"), ("zh_HK", "zh-tw")] {
+            assert_eq!(linux_fonts::prioritized_languages(Some(locale))[0], language);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn collection_faces_remain_distinct_after_deduplication() {
+        let path = std::env::temp_dir().join(format!("aurora-cjk-faces-{}.ttc", std::process::id()));
+        std::fs::write(&path, b"ttcf").unwrap();
+        let face = |index| linux_fonts::DiscoveredFont { path: path.clone(), index, is_emoji: false };
+        let fonts = linux_fonts::dedup_and_cap(vec![face(1), face(0), face(1)], 12);
+        assert_eq!(fonts.iter().map(|font| font.index).collect::<Vec<_>>(), vec![1, 0]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(target_os = "linux")]

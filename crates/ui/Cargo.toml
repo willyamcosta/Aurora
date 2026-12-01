@@ -18,6 +18,7 @@ log = "0.4"
 image = { workspace = true, features = ["gif"] }
 # Match epaint's parser when checking theme-provided font faces.
 skrifa = { version = "0.44.0", default-features = false, features = ["std"] }
+sys-locale.workspace = true
 
 # winit needs a windowing system on Linux (same as the apps).
 [target.'cfg(target_os = "linux")'.dependencies]
