@@ -318,6 +318,15 @@ pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, client: &impl Sender,
     }
 }
 
+/// The message box's width in a composer row: what is left after its two
+/// buttons (attachments, send), measured from the theme. A guess (80px)
+/// fell short with taller native controls, and the row's overflow made
+/// resizable windows (the overlay's chat) grow every frame.
+pub(super) fn composer_text_width(ui: &Ui, t: &Theme) -> f32 {
+    let buttons = 2.0 * (w::icon_button_size(t) + ui.spacing().item_spacing.x);
+    (ui.available_width() - buttons).max(0.0)
+}
+
 /// Message list plus composer. Used by Community, the Friends window and
 /// the overlay. Returns a game invite the user chose to join.
 pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, input: &mut String, height: f32, in_overlay: bool) -> Option<Action> {
@@ -381,7 +390,7 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
                         .hint_text(w::text(t!("Message {name}", name = state.persona(friend).name), 14.0, t.text_faint))
                         .font(w::font(14.5))
                         .frame(egui::Frame::NONE)
-                        .desired_width((ui.available_width() - 80.0).max(0.0)),
+                        .desired_width(composer_text_width(ui, t)),
                 ).with_edit_menu();
                 if input.len() > before && before == 0 {
                     client.send(Command::Typing { to: friend });
@@ -1060,13 +1069,20 @@ mod tests {
     /// window's size; it used to grow a little every frame.
     #[test]
     fn chat_keeps_window_size() {
+        // Adwaita's controls are taller than the default theme's: the
+        // composer's buttons overflowed a guessed width only there.
+        for t in [Theme::default(), Theme::adwaita(false)] {
+            assert_chat_keeps_window_size(t);
+        }
+    }
+
+    fn assert_chat_keeps_window_size(t: Theme) {
         let ctx = egui::Context::default();
-        let t = Theme::default();
         let mut state = State::default();
         let friend: SteamId = 76561197960287930;
         state.chats.insert(friend, (0..30).map(|i| model::ChatMessage { friend, from: friend, text: format!("message {i}"), time: 1_700_000_000 + i * 600, invite: (i % 7 == 0).then(|| model::GameInvite { app_id: 477160, connect: "+connect_lobby 1".into() }), group_invite: None, media: Vec::new() }).collect());
         let mut input = String::new();
-        let mut heights = Vec::new();
+        let mut sizes = Vec::new();
         for frame in 0..40 {
             let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), time: Some(frame as f64 / 60.0), ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
@@ -1085,11 +1101,11 @@ mod tests {
                         let h = ui.available_height();
                         let _ = chat_body(ui, &t, &state, &NoSend, friend, &mut input, h, false);
                     });
-                heights.push(r.map(|r| r.response.rect.height()).unwrap_or(0.0));
+                sizes.push(r.map(|r| r.response.rect.size()).unwrap_or_default());
             });
             out.textures_delta.clear();
         }
-        let last = heights[heights.len() - 1];
-        assert!((last - heights[5]).abs() < 0.5, "window grew: {:?}", &heights[..]);
+        let last = sizes[sizes.len() - 1];
+        assert!((last - sizes[5]).length() < 0.5, "window grew: {:?}", &sizes[..]);
     }
 }

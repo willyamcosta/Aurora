@@ -812,6 +812,12 @@ fn control_height(t: &Theme, height: f32) -> f32 {
     if t.widget_style == WidgetStyle::Adwaita { height.max(t.native_metrics.map(|m| m.min_height).unwrap_or(34.0)) } else { height }
 }
 
+/// The side of an [`icon_button`] in this theme (native themes make controls
+/// taller), for laying out rows that hold them.
+pub fn icon_button_size(t: &Theme) -> f32 {
+    control_height(t, 32.0)
+}
+
 fn focus_ring(ui: &Ui, t: &Theme, response: &Response, rect: Rect) {
     if t.widget_style == WidgetStyle::Adwaita && response.has_focus() && ui.is_enabled() {
         ui.painter().rect_stroke(rect.expand(2.0), t.corner_small(), Stroke::new(2.0, t.accent), StrokeKind::Outside);
