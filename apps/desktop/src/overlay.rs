@@ -146,6 +146,8 @@ pub struct Overlay {
     away: bool,
     /// Where focus is, asked off the UI thread while the overlay is unfocused.
     focus_probe: FocusPlaceProbe,
+    /// Who has focus while the overlay is open, for a queued Shift+Tab.
+    press_gate: PressGate,
     /// The window that had focus when the overlay opened (the game), so it
     /// gets focus back when the overlay closes.
     game_window: isize,
@@ -251,6 +253,7 @@ impl Overlay {
             had_focus: false,
             away: false,
             focus_probe: FocusPlaceProbe::default(),
+            press_gate: PressGate::default(),
             game_window: 0,
             passthrough: None,
             fallback_vp_active: false,
@@ -397,11 +400,18 @@ impl Overlay {
             self.had_focus = false;
             self.away = false;
             self.focus_probe.cancel();
+            self.press_gate = PressGate { overlay_focused: false, game_focused: true };
             self.game_window = foreground_window();
             repaint_fallback(ctx);
         }
         let want = fallback && self.enabled && wants_hotkey(&self.hotkey_focus());
         self.grab_hotkey(want);
+    }
+
+    /// A queued Shift+Tab, dropped while focus is with another app (or not
+    /// known yet): closing would hand focus to the game, away from that app.
+    fn take_press(&self) -> bool {
+        self.press_gate.take(self.open, &self.pressed)
     }
 
     fn hotkey_focus(&self) -> HotkeyFocus {
@@ -454,6 +464,7 @@ impl Overlay {
         self.suspended = false;
         self.away = false;
         self.focus_probe.cancel();
+        self.press_gate = PressGate::default();
         self.fps = None;
         self.screenshots.clear();
         self.screenshots_dirty = true;
@@ -503,6 +514,7 @@ impl Overlay {
             self.had_focus = false;
             self.away = false;
             self.focus_probe.cancel();
+            self.press_gate = PressGate { overlay_focused: false, game_focused: self.game_front };
             self.hypr_placed = false;
             self.game_window = foreground_window();
             #[cfg(target_os = "linux")]
@@ -521,6 +533,7 @@ impl Overlay {
         self.open = false;
         self.away = false;
         self.focus_probe.cancel();
+        self.press_gate = PressGate::default();
         self.hypr_placed = false;
         let suspended = std::mem::take(&mut self.suspended);
         // Give the keyboard back to the game and keep any pinned windows above it.
@@ -576,11 +589,24 @@ impl Overlay {
                 self.had_focus = true;
                 self.away = false;
                 self.focus_probe.cancel();
+                self.press_gate = PressGate { overlay_focused: true, game_focused: false };
                 false
             }
             Some(false) => {
                 let (game_window, had_focus, away) = (self.game_window, self.had_focus, self.away);
-                match focus_loss(foreground_window(), game_window, had_focus, away, || self.focus_place(ctx, rt)) {
+                let foreground = foreground_window();
+                let mut place = FocusPlace::Pending;
+                let loss = focus_loss(foreground, game_window, had_focus, away, || {
+                    place = self.focus_place(ctx, rt);
+                    place
+                });
+                self.press_gate.overlay_focused = false;
+                if foreground != 0 && foreground == game_window {
+                    self.press_gate.game_focused = true;
+                } else if place != FocusPlace::Pending {
+                    self.press_gate.game_focused = place == FocusPlace::GameWindow;
+                }
+                match loss {
                     FocusLoss::Ignore => return false,
                     FocusLoss::StayOpen => {
                         self.go_away();
@@ -665,6 +691,47 @@ impl Overlay {
             let s = self.win(*w);
             s.open && s.pinned && (*w != Win::Chat || self.chat_with.is_some())
         })
+    }
+}
+
+/// Who is known to have focus while the window overlay is open, for a
+/// queued Shift+Tab from the global hotkey.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PressGate {
+    overlay_focused: bool,
+    game_focused: bool,
+}
+
+impl PressGate {
+    /// Take a queued press if it may toggle the overlay.
+    fn take(&self, open: bool, pressed: &AtomicBool) -> bool {
+        pressed.swap(false, Ordering::Relaxed) && (!open || self.overlay_focused || self.game_focused)
+    }
+}
+
+#[cfg(test)]
+mod press_gate_tests {
+    use super::PressGate;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn shift_tab_while_focus_is_unconfirmed_is_dropped() {
+        // Focus left for an app on another monitor; Hyprland hasn't answered
+        // yet. Closing would hand focus to the game, away from that app.
+        let gate = PressGate { overlay_focused: false, game_focused: false };
+        let pressed = AtomicBool::new(true);
+        assert!(!gate.take(true, &pressed));
+        assert!(!pressed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn shift_tab_from_the_overlay_or_the_game_toggles() {
+        for gate in [PressGate { overlay_focused: true, game_focused: false }, PressGate { overlay_focused: false, game_focused: true }] {
+            assert!(gate.take(true, &AtomicBool::new(true)));
+        }
+        // Opening: the hotkey is only grabbed while the game is in front.
+        assert!(PressGate::default().take(false, &AtomicBool::new(true)));
+        assert!(!PressGate::default().take(false, &AtomicBool::new(false)));
     }
 }
 
@@ -1424,7 +1491,7 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         let dir = app.local.games.iter().find(|g| g.app_id == id).map(|g| g.install_dir.as_path());
         app.overlay.sync_hotkey(dir, ctx, &app._rt);
     }
-    if app.overlay.pressed.swap(false, Ordering::Relaxed) && app.overlay.registered {
+    if app.overlay.take_press() && app.overlay.registered {
         app.overlay.toggle();
         repaint_fallback(ctx);
     }
@@ -1444,7 +1511,7 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         if let Some((id, _)) = app.overlay.game {
             let dir = app.local.games.iter().find(|g| g.app_id == id).map(|g| g.install_dir.as_path());
             app.overlay.sync_hotkey(dir, ctx, &app._rt);
-            let toggled = if app.overlay.pressed.swap(false, Ordering::Relaxed) {
+            let toggled = if app.overlay.take_press() {
                 app.overlay.toggle();
                 true
             } else {
@@ -1557,7 +1624,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             }
             let was_open = app.overlay.open;
             // Shift+Tab while the overlay is in front closes it right here.
-            if was_open && app.overlay.pressed.swap(false, Ordering::Relaxed) && app.overlay.registered {
+            if was_open && app.overlay.take_press() && app.overlay.registered {
                 app.overlay.toggle();
             }
             let active = app.overlay.open;
