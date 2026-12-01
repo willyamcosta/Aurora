@@ -437,7 +437,12 @@ impl State {
                 self.inventory_apps.insert(*steam_id, result.clone());
             }
             Event::PlayerGames { steam_id, result } => {
-                self.player_games.insert(*steam_id, result.clone());
+                // A refresh that failed (only "private" says something about
+                // the profile) shouldn't wipe the list we already have.
+                let keep = matches!(result, Err(e) if e != "private") && matches!(self.player_games.get(steam_id), Some(Ok(_)));
+                if !keep {
+                    self.player_games.insert(*steam_id, result.clone());
+                }
             }
             Event::Achievements { app_id, result } => {
                 if let Ok(list) = result {
@@ -1374,5 +1379,39 @@ mod play_record_tests {
         assert_eq!(s.my_play_record(620, Some(&installed(None, None))), PlayRecord::default());
         let s = with_server(None, 0);
         assert_eq!(s.my_play_record(620, None), PlayRecord::default());
+    }
+}
+
+#[cfg(test)]
+mod player_games_tests {
+    use super::State;
+    use crate::Event;
+
+    fn games(s: &State) -> Option<&Result<Vec<model::PlayerGame>, String>> {
+        s.player_games.get(&7)
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_last_good_list() {
+        let mut s = State::default();
+        let game = model::PlayerGame { app_id: 620, playtime_minutes: 95, ..Default::default() };
+        s.apply(&Event::PlayerGames { steam_id: 7, result: Ok(vec![game]) });
+        s.apply(&Event::PlayerGames { steam_id: 7, result: Err("connection closed".into()) });
+        assert!(matches!(games(&s), Some(Ok(list)) if list.len() == 1));
+    }
+
+    #[test]
+    fn a_profile_turned_private_replaces_the_list() {
+        let mut s = State::default();
+        s.apply(&Event::PlayerGames { steam_id: 7, result: Ok(vec![model::PlayerGame::default()]) });
+        s.apply(&Event::PlayerGames { steam_id: 7, result: Err("private".into()) });
+        assert!(matches!(games(&s), Some(Err(e)) if e == "private"));
+    }
+
+    #[test]
+    fn a_first_failure_is_still_shown() {
+        let mut s = State::default();
+        s.apply(&Event::PlayerGames { steam_id: 7, result: Err("connection closed".into()) });
+        assert!(matches!(games(&s), Some(Err(_))));
     }
 }

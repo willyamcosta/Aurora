@@ -574,6 +574,8 @@ struct Online {
     unconnected_play: HashMap<AppId, (u64, bool)>,
     /// Language of the last request for your own games, to reload them in.
     my_games_language: Option<String>,
+    /// When to ask Steam for your play record again after a game closed.
+    my_games_reload_at: Option<tokio::time::Instant>,
     /// The running download was paused because the connection dropped.
     auto_paused: bool,
     /// Automatic downloads are allowed (the "Automatic updates" setting). When
@@ -589,6 +591,11 @@ struct Online {
     /// it didn't take; see `launch::prefix_setup`).
     prefix_setups: std::collections::HashSet<AppId>,
 }
+
+/// How long after a game closes to ask for your play record again: the
+/// headless host signs out up to ~5 s after the game, and Steam books the
+/// session only then.
+const MY_GAMES_SETTLE: Duration = Duration::from_secs(20);
 
 /// Seconds before reconnect attempt `n` (1, 2, …), like Steam: quick at
 /// first, then at most once a minute.
@@ -697,6 +704,7 @@ async fn online(
         persona_state: PersonaState::Online,
         unconnected_play: HashMap::new(),
         my_games_language: None,
+        my_games_reload_at: None,
         auto_paused: false,
         auto_downloads: true,
         cache_dirty: false,
@@ -1684,7 +1692,7 @@ async fn online(
                     if steam_id == st.me {
                         st.my_games_language = Some(language.clone());
                     }
-                    st.load_player_games(steam_id, language, sink, Duration::ZERO);
+                    st.load_player_games(steam_id, language, sink);
                 }
                 Some(Command::LoadAchievementProgress { app_ids }) => st.load_achievement_progress(app_ids, sink),
                 Some(Command::LoadAchievements { app_id, language }) => st.load_achievements(app_id, language, None, sink),
@@ -1926,11 +1934,15 @@ async fn online(
                     st.playing = None;
                     let _ = games_played(&conn, None);
                 }
-                st.reload_my_games_later(sink);
+                st.reload_my_games_later();
                 sink(Event::GameStopped { app_id });
                 if st.drm_relaunch.remove(&app_id) {
                     sink(Event::RelaunchForSteamDrm { app_id });
                 }
+            }
+            _ = sleep_until(st.my_games_reload_at), if st.my_games_reload_at.is_some() => {
+                st.my_games_reload_at = None;
+                st.reload_my_games(sink);
             }
             _ = sleep_until(retry_at), if retry_at.is_some() && !connecting => {
                 retry_at = None;
@@ -3158,22 +3170,25 @@ impl Online {
     /// Steam books a session into the account's play record once the game
     /// stops being played; for the headless host that's when it signs out, a
     /// few seconds after the game closes. Ask again after that, so a game's
-    /// page shows the session without restarting.
-    fn reload_my_games_later(&self, sink: &Sink) {
+    /// page shows the session without restarting. The session loop fires it,
+    /// so it goes out on whatever connection is current by then, not one a
+    /// reconnect has since replaced.
+    fn reload_my_games_later(&mut self) {
+        self.my_games_reload_at = Some(tokio::time::Instant::now() + MY_GAMES_SETTLE);
+    }
+
+    fn reload_my_games(&self, sink: &Sink) {
         if self.link != Link::Online {
             return;
         }
         if let Some(language) = self.my_games_language.clone() {
-            self.load_player_games(self.me, language, sink, Duration::from_secs(20));
+            self.load_player_games(self.me, language, sink);
         }
     }
 
-    fn load_player_games(&self, steam_id: SteamId, language: String, sink: &Sink, after: Duration) {
+    fn load_player_games(&self, steam_id: SteamId, language: String, sink: &Sink) {
         let (conn, sink) = (self.conn.clone(), sink.clone());
         tokio::spawn(async move {
-            if !after.is_zero() {
-                tokio::time::sleep(after).await;
-            }
             let req = CPlayerGetOwnedGamesRequest {
                 steamid: Some(steam_id),
                 include_appinfo: Some(true),
