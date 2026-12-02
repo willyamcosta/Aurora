@@ -1136,8 +1136,13 @@ impl SteamApp {
         if !accepts {
             return;
         }
+        if let Some(invite) = crate::overlay::invite_for_request(app_id, dialog, target, &self.state) {
+            self.overlay.open_for_game_request(ctx);
+            self.overlay.show_invites(invite);
+            return;
+        }
         let (page, arg) = match dialog {
-            "friends" | "players" | "invite" | "invite_connect" => ("community".into(), None),
+            "friends" | "players" => ("community".into(), None),
             "settings" => ("settings".into(), None),
             "community" | "officialgamegroup" => View::Hub { app: app_id, tab: HubTab::All }.to_page(),
             "stats" | "achievements" => View::Achievements { app: app_id, friend: None }.to_page(),

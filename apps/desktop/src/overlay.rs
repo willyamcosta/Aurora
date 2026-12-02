@@ -25,6 +25,8 @@ use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
 
 mod achievement_notifications;
+mod invite;
+pub(crate) use invite::invite_for_request;
 
 /// The overlay's windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,10 +43,12 @@ enum Win {
     /// Per-game Steam Input / controller layout switcher.
     Controller,
     Pages,
+    /// Friends to invite, when the game asks (its "Invite friends" button).
+    Invite,
 }
 
 impl Win {
-    const ALL: [Win; 9] = [
+    const ALL: [Win; 10] = [
         Win::Overview,
         Win::Achievements,
         Win::Friends,
@@ -54,6 +58,7 @@ impl Win {
         Win::Screenshots,
         Win::Controller,
         Win::Pages,
+        Win::Invite,
     ];
 }
 
@@ -114,7 +119,9 @@ pub struct Overlay {
     notes: String,
     search: String,
     show_offline: bool,
-    wins: [WinState; 9],
+    wins: [WinState; 10],
+    /// The open invite list (see `invite`).
+    invite: Option<invite::InviteList>,
     tab: Option<u64>,
     pages: Vec<PageTab>,
     next_tab: u64,
@@ -194,13 +201,14 @@ impl Overlay {
         let main = ctx.clone();
         client::ingame::set_waker(move || crate::ingame::wake(&main, std::time::Duration::ZERO));
         let closed = WinState { open: false, pinned: false, opacity: 0.85 };
-        let mut wins = [closed; 9];
+        let mut wins = [closed; 10];
         // Like Steam: the game overview and friends open by default.
         wins[Win::Overview as usize].open = true;
         wins[Win::Friends as usize].open = true;
         Self {
             open: false,
             suspended: false,
+            invite: None,
             manager,
             hotkey,
             registered: false,
@@ -515,6 +523,12 @@ impl Overlay {
         let state = self.win_mut(win);
         state.open = false;
         state.pinned = false;
+    }
+
+    /// Open the invite list for what a game asked to invite friends to.
+    pub(crate) fn show_invites(&mut self, invite: crate::shell::Invite) {
+        self.invite = Some(invite::InviteList { invite, sent: Default::default(), search: String::new() });
+        self.show_panel(Win::Invite);
     }
 
     pub(crate) fn show_page(&mut self, page: String, arg: Option<String>) {
@@ -1315,6 +1329,7 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     controller_window(app, &ctx, t, actions);
     community_window(app, &ctx, t, actions);
     steam_pages_window(app, &ctx, t, actions);
+    invite::window(app, &ctx, t, actions);
     crate::builtin::group_chat::modals(&ctx, t, &app.state, &app.client, &mut app.overlay.group_ui);
     crate::builtin::chat_render::show_lightbox(&ctx, t);
     if active && ctx.embed_viewports() {
@@ -1636,7 +1651,7 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         close = w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked();
-                        if win != Win::Pages {
+                        if !matches!(win, Win::Pages | Win::Invite) {
                             let tip = if s.pinned { t!("Unpin: hide this window when the overlay closes") } else { t!("Pin: keep this window over the game") };
                             pin = w::icon_button(ui, t, if s.pinned { icons::PUSH_PIN_SLASH } else { icons::PUSH_PIN }, tip, s.pinned, 0).clicked();
                         }
