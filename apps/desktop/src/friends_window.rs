@@ -46,7 +46,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         .with_min_inner_size([300.0, 420.0])
         .with_decorations(false)
         .with_icon(std::sync::Arc::new(ui::brand::window_icon(64)));
-    let viewport = egui::ViewportId::from_hash_of("friends-window");
+    let viewport = viewport_id();
     if !ctx.embed_viewports() {
         let ptr = AppPtr(app);
         ctx.show_viewport_deferred(viewport, builder, move |ui, _| {
@@ -235,4 +235,9 @@ fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group
     ui.separator();
     let h = ui.available_height();
     group_chat::group_view(ui, &t, &app.state, &app.client, group_id, &mut app.friends_window.group_ui, actions, false, h);
+}
+
+/// The Friends & Chat window's viewport.
+pub(crate) fn viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("friends-window")
 }

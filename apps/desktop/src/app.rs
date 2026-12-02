@@ -549,15 +549,24 @@ impl SteamApp {
             self.local = l;
         }
         let now = ctx.input(|i| i.time);
+        let focused = [egui::ViewportId::ROOT, crate::friends_window::viewport_id()].into_iter().any(|id| ctx.input_for(id, |i| i.focused));
+        let away = crate::desktop_notify::Away { unfocused: !focused, overlay_in_game: self.overlay.ingame.is_some(), now: crate::desktop_notify::unix_now() };
         while let Ok(e) = self.events.try_recv() {
             // Toast-worthy things are decided before state changes.
             if let Event::Message(m) = &e {
                 let open = (self.prefs.page == "community" && self.current_arg.as_deref() == Some(&m.friend.to_string()))
                     || (self.friends_window.open && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Friend(m.friend)));
-                if m.from != self.state.steam_id && !open && self.prefs.toast_messages {
+                if m.from != self.state.steam_id && self.prefs.toast_messages {
                     let name = self.state.persona(m.from).name;
                     let body = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
-                    self.toast(now, name, body);
+                    // An open conversation in a window nobody is looking at
+                    // still gets a desktop notification, like Steam's.
+                    if away.wants(m.time) {
+                        crate::desktop_notify::show(&self._rt, name.clone(), body.clone());
+                    }
+                    if !open {
+                        self.toast(now, name, body);
+                    }
                 }
             }
             if let Event::GroupMessage(m) = &e {
@@ -577,6 +586,9 @@ impl SteamApp {
                             let group_name = self.state.group_display_name(g);
                             let sender = self.state.persona(m.from).display_name();
                             let preview = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
+                            if away.wants(m.time) {
+                                crate::desktop_notify::show(&self._rt, group_name.clone(), format!("{sender}: {preview}"));
+                            }
                             self.toast(now, group_name, format!("{sender}: {preview}"));
                         }
                     }
