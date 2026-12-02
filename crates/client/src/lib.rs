@@ -641,6 +641,8 @@ pub enum Event {
     GameConnect { app_id: AppId, connect: Option<String> },
     /// A chat message, incoming or sent by you (`from == your SteamID`).
     Message(ChatMessage),
+    /// A message we showed as sent didn't reach Steam: take it out again.
+    MessageNotSent { friend: SteamId, text: String },
     Typing { from: SteamId },
     History { friend: SteamId, messages: Vec<ChatMessage> },
     ChatGroups(Vec<ChatGroup>),

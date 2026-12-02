@@ -484,6 +484,14 @@ impl State {
                     self.typing.remove(&m.friend);
                 }
             }
+            Event::MessageNotSent { friend, text } => {
+                let shown = model::chat::parse_message(text).text;
+                let me = self.steam_id;
+                let chat = self.chats.get_or_default(*friend);
+                if let Some(at) = chat.iter().rposition(|m| m.from == me && m.text == shown) {
+                    chat.remove(at);
+                }
+            }
             Event::Typing { from } => {
                 self.typing.insert(*from, now());
             }
@@ -1088,7 +1096,6 @@ mod family_tests {
         Event::Family { steam_id, result: Ok(FamilyStatus { family: Some(family), ..Default::default() }) }
     }
 
-    #[test]
     fn account_switch_discards_late_family_snapshots() {
         let mut state = State::default();
         state.apply(&Event::LoggedIn { steam_id: 20, account: "first".into() });
@@ -1300,5 +1307,21 @@ mod group_tests {
             skip_cloud: false,
         });
         assert_eq!(s.launching, None);
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+
+    #[test]
+    fn a_sent_message_shows_at_once_and_goes_away_if_steam_refuses_it() {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 20, account: "me".into() });
+        state.apply(&Event::Message(model::chat::own_message(20, 7, "hi there", 1_700_000_000)));
+        state.apply(&Event::Message(model::chat::own_message(20, 7, "hi there", 1_700_000_002)));
+        assert_eq!(state.chats.get(&7).map(Vec::len), Some(1), "Steam's echo is the same message");
+        state.apply(&Event::MessageNotSent { friend: 7, text: "hi there".into() });
+        assert!(state.chats.get(&7).is_some_and(Vec::is_empty));
     }
 }

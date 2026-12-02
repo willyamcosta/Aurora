@@ -1056,6 +1056,39 @@ mod tests {
         }
     }
 
+    fn painted(out: &egui::FullOutput, text: &str) -> bool {
+        out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains(text)))
+    }
+
+    /// A message that arrives while you're reading the newest ones shows up
+    /// without scrolling, like Steam.
+    #[test]
+    fn a_new_message_is_shown_without_scrolling() {
+        let ctx = egui::Context::default();
+        let t = Theme::default();
+        let mut state = State::default();
+        let friend: SteamId = 76561197960287930;
+        let msg = |i: u64, text: String| model::ChatMessage { friend, from: friend, text, time: 1_700_000_000 + i * 600, invite: None, group_invite: None, media: Vec::new() };
+        state.chats.insert(friend, (0..40).map(|i| msg(i, format!("message {i}"))).collect());
+        let mut input = String::new();
+        let mut shown = false;
+        for frame in 0..30 {
+            if frame == 15 {
+                state.apply(&client::Event::Message(msg(41, "the newest one".into())));
+            }
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 500.0))), time: Some(frame as f64 / 60.0), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let h = ui.available_height();
+                    let _ = chat_body(ui, &t, &state, &NoSend, friend, &mut input, h, false);
+                });
+            });
+            shown = painted(&out, "the newest one");
+            out.textures_delta.clear();
+        }
+        assert!(shown, "the new message is below the visible part of the chat");
+    }
+
     /// The chat inside a resizable window (like the overlay's) must keep the
     /// window's size; it used to grow a little every frame.
     #[test]

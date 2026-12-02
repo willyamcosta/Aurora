@@ -2779,6 +2779,12 @@ pub mod chat {
         None
     }
 
+    /// A message you just sent to `friend`, as the chat shows it.
+    pub fn own_message(me: crate::SteamId, friend: crate::SteamId, raw: &str, time: u64) -> crate::ChatMessage {
+        let parsed = parse_message(raw);
+        crate::ChatMessage { friend, from: me, text: parsed.text, time, invite: parsed.invite, group_invite: parsed.group_invite, media: parsed.media }
+    }
+
     /// Parse Steam chat markup into display text plus optional invites and media/link previews.
     pub fn parse_message(raw: &str) -> ParsedChat {
         let mut out = String::new();

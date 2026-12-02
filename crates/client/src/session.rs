@@ -2363,6 +2363,9 @@ impl Online {
     }
 
     async fn send_direct_message(conn: Connection, sink: Sink, me: SteamId, to: SteamId, text: String) {
+        // Shown at once, like Steam: waiting for Steam's answer made sending feel
+        // slow. If Steam echoes it back, the state drops that duplicate.
+        sink(Event::Message(model::chat::own_message(me, to, &text, unix_now())));
         let r: Result<CFriendMessagesSendMessageResponse, _> = conn
             .call(
                 "FriendMessages.SendMessage#1",
@@ -2375,20 +2378,9 @@ impl Online {
                 },
             )
             .await;
-        match r {
-            Ok(r) => {
-                let parsed = model::chat::parse_message(if r.modified_message().is_empty() { &text } else { r.modified_message() });
-                sink(Event::Message(model::ChatMessage {
-                    friend: to,
-                    from: me,
-                    text: parsed.text,
-                    time: r.server_timestamp() as u64,
-                    invite: parsed.invite,
-                    group_invite: parsed.group_invite,
-                    media: parsed.media,
-                }))
-            }
-            Err(e) => sink(Event::Error(format!("Message not sent: {e}"))),
+        if let Err(e) = r {
+            sink(Event::MessageNotSent { friend: to, text });
+            sink(Event::Error(format!("Message not sent: {e}")));
         }
     }
 
