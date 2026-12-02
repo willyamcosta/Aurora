@@ -1946,6 +1946,9 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, id: model::SteamId, ac
             open_chat(app, p.steam_id, actions);
             ui.close();
         }
+        if crate::friend_game::menu_items(ui, &app.state, p, actions) {
+            ui.close();
+        }
         for (option, label) in &options {
             if ui.button(format!("{}  {}", icons::USER_PLUS, label)).clicked() {
                 invite = Some(option.clone());

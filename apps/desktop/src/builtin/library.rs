@@ -2945,11 +2945,19 @@ impl Library {
             if friends.is_empty() {
                 ui.label(w::text(t!("None of your friends are playing this right now."), 13.0, t.text_faint));
             }
+            let mut actions = Vec::new();
             ui.horizontal_wrapped(|ui| {
                 for p in friends {
-                    w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(t.in_game)).on_hover_text(&p.name);
+                    let r = w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(t.in_game)).on_hover_text(p.display_name());
+                    if r.clicked() {
+                        actions.push(extensions::Action::OpenChat(p.steam_id));
+                    }
+                    r.context_menu(|ui| crate::friend_game::avatar_menu(ui, &t, ctx.state, &p, &mut actions));
                 }
             });
+            for a in actions {
+                ctx.act(a);
+            }
         });
         ui.add_space(12.0);
 

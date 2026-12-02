@@ -481,6 +481,10 @@ pub struct Persona {
     /// How to join them: the game's own launch arguments (rich presence "connect").
     #[serde(default)]
     pub connect: Option<String>,
+    /// Their game says it can be joined (Steam's "in joinable game" persona
+    /// flag), even before it has published a connect string.
+    #[serde(default)]
+    pub joinable: bool,
     /// They're broadcasting their game on Steam.
     #[serde(default)]
     pub broadcasting: bool,

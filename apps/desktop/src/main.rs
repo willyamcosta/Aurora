@@ -7,6 +7,7 @@ mod bigpicture;
 mod builtin;
 mod chrome;
 mod demo;
+mod friend_game;
 mod friends_window;
 mod image_cache;
 mod sized_images;

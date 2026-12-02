@@ -1340,19 +1340,9 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         }
         // In a game: join them, see their server, watch their broadcast, like Steam.
         if let Some(game) = persona.game_app_id.filter(|_| persona.in_game()) {
-            let game_name = app.state.app_name(game).map(String::from).unwrap_or_else(|| t!("the game").to_string());
             ui.separator();
-            if let Some(args) = persona.join_args() {
-                if ui.button(format!("{}  {}", icons::PLAY, t!("Join game"))).on_hover_text(&args).clicked() {
-                    match app.local.games.iter().find(|g| g.app_id == game) {
-                        Some(g) => {
-                            app.client.send(Command::Launch { app_id: game, install_dir: g.install_dir.clone(), args: client::LaunchArgs::connect(args) });
-                            actions.push(Action::Toast(t!("Joining {name} in {game}…", name = persona.display_name(), game = game_name)));
-                        }
-                        None => actions.push(Action::Toast(t!("Install {game} to join {name}.", game = game_name, name = persona.display_name()))),
-                    }
-                    ui.close();
-                }
+            if crate::friend_game::menu_items(ui, &app.state, persona, actions) {
+                ui.close();
             }
             if let Some(addr) = persona.server.clone() {
                 if ui.button(format!("{}  {}", icons::INFO, t!("View server info"))).clicked() {

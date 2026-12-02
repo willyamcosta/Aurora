@@ -273,6 +273,8 @@ pub struct SteamApp {
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
     anti_cheat_notices: VecDeque<AntiCheatNotice>,
+    /// A friend's game being joined once it says how.
+    join_wait: Option<crate::friend_game::JoinWait>,
     /// Links waiting for sign-in to finish.
     pending_links: Vec<String>,
     /// Main window is hidden in the tray.
@@ -485,6 +487,7 @@ impl SteamApp {
             links: crate::links::listen(cc.egui_ctx.clone()),
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
+            join_wait: None,
             pending_links: link.into_iter().collect(),
             hidden: false,
             tray_restore_retry_at: None,
@@ -599,6 +602,7 @@ impl SteamApp {
                 }
                 Event::LoggedOut { reason } => {
                     self.anti_cheat_notices.clear();
+                    self.join_wait = None;
                     if !self.bigpicture.system.is_steam_deck() {
                         self.bigpicture.leave(ctx);
                     }
@@ -796,6 +800,11 @@ impl SteamApp {
                 Action::ToggleOverlay => self.overlay.toggle(),
                 Action::ToggleSmallMode => self.prefs.small_mode = !self.prefs.small_mode,
                 Action::EnterBigPicture => self.bigpicture.enter(ctx),
+                Action::JoinFriendGame(friend) => {
+                    if let Some(app_id) = self.state.persona(friend).game_app_id {
+                        self.join_wait = Some(crate::friend_game::JoinWait { friend, app_id });
+                    }
+                }
                 Action::JoinGame { app_id, connect } => {
                     let now = ctx.input(|i| i.time);
                     if let Err(msg) = client::safe_connect_args(&connect) {
@@ -1000,6 +1009,19 @@ impl SteamApp {
         }
         sync_texture(ctx, &mut self.bg_tex, bg_path.as_deref(), bg_wrap, "theme-bg");
         sync_texture(ctx, &mut self.logo_tex, logo_path.as_deref(), egui::TextureWrapMode::ClampToEdge, "theme-logo");
+    }
+
+    /// Join a friend once their game says how, or let the player give up.
+    fn join_wait_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        use crate::friend_game::{JoinStep, join_step, waiting_dialog};
+        let Some(wait) = &self.join_wait else { return };
+        match join_step(wait, &self.state.persona(wait.friend)) {
+            JoinStep::Join(connect) => actions.push(Action::JoinGame { app_id: wait.app_id, connect }),
+            JoinStep::Give => {}
+            JoinStep::Wait if !waiting_dialog(ctx, &self.prefs.theme, wait) => return,
+            JoinStep::Wait => {}
+        }
+        self.join_wait = None;
     }
 
     fn anti_cheat_notice(&mut self, ctx: &egui::Context) {
@@ -1783,6 +1805,7 @@ impl eframe::App for SteamApp {
         if signed_in {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs(ui, cx));
             self.anti_cheat_notice(&ctx);
+            self.join_wait_dialog(&ctx, &mut actions);
         }
         let env = Env {
             state: &self.state, local: &self.local, theme: &self.prefs.theme,
