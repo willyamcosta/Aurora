@@ -2,7 +2,8 @@
 name = "html_shim"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Naked functions (the dlsym export) need 1.88.
+rust-version = "1.88"
 license.workspace = true
 description = "Linux LD_PRELOAD shim completing ISteamHTMLSurface::CreateBrowser when running under Aurora's headless steamhost (without steamwebhelper)"
 
