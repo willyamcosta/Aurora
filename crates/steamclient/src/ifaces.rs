@@ -829,7 +829,7 @@ extern "C" fn fr_overlay_invite(_t: This, lobby: u64) {
 extern "C" fn fr_overlay_invite_connect(_t: This, connect: *const c_char) {
     overlay("invite_connect".into(), unsafe { text(connect) });
 }
-/// InviteUserToGame: an invite link in chat (what reaches official clients).
+/// InviteUserToGame: Aurora sends Steam's own game invite.
 extern "C" fn fr_invite_to_game(_t: This, friend: u64, connect: *const c_char) -> bool {
     let connect = unsafe { text(connect) };
     crate::log!("invite {friend} with {connect:?}");

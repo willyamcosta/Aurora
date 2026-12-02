@@ -2477,27 +2477,6 @@ pub struct GameInvite {
     pub connect: String,
 }
 
-impl GameInvite {
-    /// A link that starts the game with the join arguments, for invites in
-    /// chat. (Steam strips `[gameinvite]` markup that doesn't come from its
-    /// own client, so we can't send that; lobby invites go through the
-    /// lobby itself and Steam writes their chat message.) Any Steam client
-    /// opens it; ours shows it as an invite card.
-    pub fn link(&self) -> String {
-        if self.connect.is_empty() {
-            return format!("steam://run/{}", self.app_id);
-        }
-        let mut args = String::new();
-        for b in self.connect.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'+' | b':' => args.push(b as char),
-                _ => args.push_str(&format!("%{b:02X}")),
-            }
-        }
-        format!("steam://run/{}//{args}", self.app_id)
-    }
-}
-
 /// Steam chat markup ("BBCode") to plain text plus any embedded game or
 /// group-chat invite.
 pub mod chat {
@@ -2997,12 +2976,10 @@ pub mod chat {
         }
 
         #[test]
-        fn links() {
+        fn reads_invite_links_from_older_aurora_messages() {
             let me = GameInvite { app_id: 10, connect: "+connect_lobby 1234 -x \"a b\"".into() };
-            assert_eq!(me.link(), "steam://run/10//+connect_lobby%201234%20-x%20%22a%20b%22");
-            assert_eq!(parse(&format!("Join me! {}", me.link())).1, Some(me));
+            assert_eq!(parse("Join me! steam://run/10//+connect_lobby%201234%20-x%20%22a%20b%22").1, Some(me));
             let plain = GameInvite { app_id: 477160, connect: String::new() };
-            assert_eq!(plain.link(), "steam://run/477160");
             assert_eq!(parse("Play it with me! steam://run/477160 now").1, Some(plain));
         }
 

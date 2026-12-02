@@ -1206,7 +1206,14 @@ async fn online(
                     // Steam's own lobby invite: it lets them in (private and
                     // friends-only lobbies) and Steam writes the [lobbyinvite]
                     // chat message every client shows.
-                    crate::ipc::lobby_invite(&st.conn, app_id, lobby, friend);
+                    if let Err(e) = crate::ipc::lobby_invite(&st.conn, app_id, lobby, friend) {
+                        sink(Event::Error(format!("Couldn't send the invite: {e}")));
+                    }
+                }
+                Some(Command::InviteToGame { app_id, connect, friend }) => {
+                    if let Err(e) = crate::ipc::game_invite(&st.conn, app_id, st.me, friend, &connect) {
+                        sink(Event::Error(format!("Couldn't send the invite: {e}")));
+                    }
                 }
                 Some(Command::LoadHistory { friend }) => st.load_history(friend, sink),
                 Some(Command::LoadProfile { steam_id }) => st.load_profile(steam_id, sink),
@@ -3713,8 +3720,10 @@ impl Online {
                 let _ = reply.send(Reply::Ok);
             }
             Request::LobbyInvite { lobby, user } => {
-                crate::ipc::lobby_invite(&conn, app_id, lobby, user);
-                let _ = reply.send(Reply::Ok);
+                let _ = reply.send(match crate::ipc::lobby_invite(&conn, app_id, lobby, user) {
+                    Ok(()) => Reply::Ok,
+                    Err(e) => Reply::Err { message: e.to_string() },
+                });
             }
             Request::Signal { to, data, lobby } => {
                 crate::ipc::signal(&conn, app_id, me, to, &data, lobby);
@@ -3861,10 +3870,10 @@ impl Online {
                 let _ = reply.send(Reply::Ok);
             }
             Request::GameInvite { friend, connect } => {
-                // Official clients drop invite markup from other clients; a
-                // steam://run link arrives as a normal, clickable message.
-                self.send_message(friend, invite_link(app_id, &connect), _sink);
-                let _ = reply.send(Reply::Ok);
+                let _ = reply.send(match crate::ipc::game_invite(&self.conn, app_id, self.me, friend, &connect) {
+                    Ok(()) => Reply::Ok,
+                    Err(e) => Reply::Err { message: e.to_string() },
+                });
             }
             Request::ServerList { filter, max } => {
                 tokio::spawn(async move {
@@ -4500,15 +4509,6 @@ fn lobby_of(connect: &str) -> u64 {
     0
 }
 
-/// `steam://run/<app>//<args>`: Steam starts the game with these arguments.
-fn invite_link(app_id: AppId, connect: &str) -> String {
-    let args: String = connect
-        .bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~+".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect();
-    format!("steam://run/{app_id}//{args}")
-}
-
 /// Fetch the user's Steam Family status, request personas for non-friend
 /// members/inviters, and emit `Event::Family`.
 async fn reload_family(gate: &tokio::sync::Mutex<()>, conn: &Connection, sink: &Sink, me: SteamId, language: &str) {
@@ -4533,7 +4533,6 @@ mod invite_tests {
     fn connect_strings() {
         assert_eq!(super::lobby_of("+connect_lobby 109775243904435019"), 109775243904435019);
         assert_eq!(super::lobby_of("-dev +connect 1.2.3.4"), 0);
-        assert_eq!(super::invite_link(477160, "+connect_lobby 5"), "steam://run/477160//+connect_lobby%205");
     }
 }
 

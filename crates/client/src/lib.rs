@@ -150,6 +150,9 @@ pub enum Command {
     /// Invite a friend into the running game's lobby: lets them in (private
     /// lobbies) and sends a game invite that joins it.
     InviteToLobby { app_id: AppId, lobby: u64, friend: SteamId },
+    /// Invite a friend to a game (with the arguments that join you, or none
+    /// to just start it), as Steam's client does.
+    InviteToGame { app_id: AppId, connect: String, friend: SteamId },
     /// Send a friend request, or accept one you received.
     AddFriend { steam_id: SteamId },
     /// Remove a friend, or ignore a friend request.
@@ -419,6 +422,7 @@ impl std::fmt::Debug for Command {
             Command::SendMessage { to, text } => f.debug_struct("SendMessage").field("to", to).field("text", text).finish(),
             Command::SendChatAttachment { recipient, .. } => f.debug_struct("SendChatAttachment").field("recipient", recipient).finish_non_exhaustive(),
             Command::InviteToLobby { app_id, lobby, friend } => f.debug_struct("InviteToLobby").field("app_id", app_id).field("lobby", lobby).field("friend", friend).finish(),
+            Command::InviteToGame { app_id, connect, friend } => f.debug_struct("InviteToGame").field("app_id", app_id).field("connect", connect).field("friend", friend).finish(),
             Command::AddFriend { steam_id } => f.debug_struct("AddFriend").field("steam_id", steam_id).finish(),
             Command::RemoveFriend { steam_id } => f.debug_struct("RemoveFriend").field("steam_id", steam_id).finish(),
             Command::SetNickname { steam_id, nickname } => f.debug_struct("SetNickname").field("steam_id", steam_id).field("nickname", nickname).finish(),
