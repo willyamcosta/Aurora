@@ -4,7 +4,8 @@
 //! profile" or "invite friends" button did nothing. The ISteamFriends object
 //! Valve's steamclient.so returns gets a copy of its vtable with the
 //! `ActivateGameOverlay*` slots pointing here; they ask Aurora to open its own
-//! overlay on that page instead. Every other method stays Valve's.
+//! overlay on that page instead, and the ISteamUtils object says the overlay
+//! is enabled, as games check that first. Every other method stays Valve's.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
@@ -26,25 +27,47 @@ pub(crate) struct OverlayRequest {
     pub target: String,
 }
 
+/// The interface a version string names, among those we patch.
+pub(crate) fn interface_of(version: &str) -> Option<&'static str> {
+    if version.starts_with("SteamFriends") {
+        Some("ISteamFriends")
+    } else if version.starts_with("SteamUtils") {
+        Some("ISteamUtils")
+    } else {
+        None
+    }
+}
+
 /// The vtable slot of each method we replace, for one interface version.
 fn slot(version: &str, method: &str) -> Option<usize> {
     layout(version)?.iter().position(|m| *m == method)
 }
 
 fn layout(version: &str) -> Option<&'static [&'static str]> {
-    tables::LAYOUTS.iter().find(|(v, iface, _)| *v == version && *iface == "ISteamFriends").map(|(_, _, methods)| *methods)
+    let wanted = interface_of(version)?;
+    tables::LAYOUTS.iter().find(|(v, iface, _)| *v == version && *iface == wanted).map(|(_, _, methods)| *methods)
 }
 
-fn replacements() -> [(&'static str, *const c_void); 6] {
-    [
-        ("ActivateGameOverlay", overlay_dialog as *const c_void),
-        ("ActivateGameOverlayToUser", overlay_to_user as *const c_void),
-        ("ActivateGameOverlayToWebPage", overlay_to_web_page as *const c_void),
-        ("ActivateGameOverlayToStore", overlay_to_store as *const c_void),
-        ("ActivateGameOverlayInviteDialog", overlay_invite as *const c_void),
-        ("ActivateGameOverlayInviteDialogConnectString", overlay_invite_connect as *const c_void),
-    ]
+fn replacements(version: &str) -> &'static [(&'static str, Slot)] {
+    match interface_of(version) {
+        Some("ISteamFriends") => &[
+            ("ActivateGameOverlay", Slot(overlay_dialog as *const c_void)),
+            ("ActivateGameOverlayToUser", Slot(overlay_to_user as *const c_void)),
+            ("ActivateGameOverlayToWebPage", Slot(overlay_to_web_page as *const c_void)),
+            ("ActivateGameOverlayToStore", Slot(overlay_to_store as *const c_void)),
+            ("ActivateGameOverlayInviteDialog", Slot(overlay_invite as *const c_void)),
+            ("ActivateGameOverlayInviteDialogConnectString", Slot(overlay_invite_connect as *const c_void)),
+        ],
+        // Games ask before opening a page in the overlay and use the browser
+        // (or nothing) when Valve's engine, which has no overlay, says no.
+        Some("ISteamUtils") => &[("IsOverlayEnabled", Slot(overlay_enabled as *const c_void))],
+        _ => &[],
+    }
 }
+
+/// A function pointer for a vtable slot.
+struct Slot(*const c_void);
+unsafe impl Sync for Slot {}
 
 /// A copy we made: the vtable it came from, how many slots it has, and its
 /// address point. Several objects of one class can share one.
@@ -59,7 +82,7 @@ static COPIES: Mutex<Vec<Copy>> = Mutex::new(Vec::new());
 /// Point `object`'s vtable at a copy with the overlay calls replaced.
 ///
 /// # Safety
-/// `object` must be an ISteamFriends of `version` from steamclient.so.
+/// `object` must be an ISteamFriends or ISteamUtils of `version` from steamclient.so.
 pub(crate) unsafe fn redirect(object: *mut c_void, version: &str) {
     let Some(methods) = layout(version) else { return };
     if object.is_null() {
@@ -93,9 +116,9 @@ pub(crate) unsafe fn redirect(object: *mut c_void, version: &str) {
 unsafe fn patched_copy(real: *const *const c_void, version: &str, len: usize) -> usize {
     let start = unsafe { real.sub(VTABLE_HEADER) };
     let mut copy: Vec<*const c_void> = (0..VTABLE_HEADER + len).map(|i| unsafe { *start.add(i) }).collect();
-    for (method, f) in replacements() {
+    for (method, f) in replacements(version) {
         if let Some(i) = slot(version, method) {
-            copy[VTABLE_HEADER + i] = f;
+            copy[VTABLE_HEADER + i] = f.0;
         }
     }
     let copy: &'static mut [*const c_void] = Box::leak(copy.into_boxed_slice());
@@ -132,6 +155,11 @@ unsafe extern "C" fn overlay_invite(_this: *mut c_void, lobby: u64) {
 
 unsafe extern "C" fn overlay_invite_connect(_this: *mut c_void, connect: *const c_char) {
     ask("invite_connect".into(), text(connect));
+}
+
+/// Only games Aurora started with its overlay get these tables.
+unsafe extern "C" fn overlay_enabled(_this: *mut c_void) -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -178,6 +206,19 @@ mod tests {
         unsafe { to_user(obj, c"SteamID".as_ptr(), 76561197960265729) };
         let sent = crate::aurora_ipc::recorded();
         assert!(sent.contains(&OverlayRequest { dialog: "user:steamid".into(), target: "76561197960265729".into() }));
+    }
+
+    #[test]
+    fn valves_utils_say_the_overlay_is_enabled() {
+        let (mut object, _vt) = fake_object("SteamUtils010");
+        let obj = (&mut *object) as *mut *const *const c_void as *mut c_void;
+        unsafe { redirect(obj, "SteamUtils010") };
+        let vt = *object;
+        let at = slot("SteamUtils010", "IsOverlayEnabled").unwrap();
+        let enabled: unsafe extern "C" fn(*mut c_void) -> bool = unsafe { std::mem::transmute(*vt.add(at)) };
+        assert!(unsafe { enabled(obj) });
+        let first: extern "C" fn(*mut c_void) -> u32 = unsafe { std::mem::transmute(*vt) };
+        assert_eq!(first(obj), 7, "other methods stay Valve's");
     }
 
     #[test]

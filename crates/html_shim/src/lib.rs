@@ -629,7 +629,7 @@ unsafe extern "C" fn my_get_generic(
         let vt = *(real as *const *const *const c_void);
         let f: GetGenericFn = std::mem::transmute(*vt.add(12));
         let iface = f(real, user, pipe, ver);
-        redirect_friends(iface, ver);
+        redirect_overlay_calls(iface, ver);
         iface
     }
 }
@@ -646,19 +646,36 @@ unsafe extern "C" fn my_get_friends(self_: *mut c_void, user: i32, pipe: i32, ve
         let f: GetGenericFn = std::mem::transmute(*vt.add(8));
         f(real, user, pipe, ver)
     };
-    redirect_friends(friends, ver);
+    redirect_overlay_calls(friends, ver);
     friends
 }
 
-/// An ISteamFriends (by either getter) gets its overlay calls sent to Aurora,
-/// when Aurora started this game.
-fn redirect_friends(iface: *mut c_void, ver: *const c_char) {
+/// GetISteamUtils (slot 9 in every ISteamClient version): Valve's object,
+/// saying the overlay is enabled (see `friends_overlay`).
+unsafe extern "C" fn my_get_utils(self_: *mut c_void, pipe: i32, ver: *const c_char) -> *mut c_void {
+    type GetUtilsFn = unsafe extern "C" fn(*mut c_void, i32, *const c_char) -> *mut c_void;
+    let real = unsafe { real_client(self_) };
+    if real.is_null() {
+        return std::ptr::null_mut();
+    }
+    let utils = unsafe {
+        let vt = *(real as *const *const *const c_void);
+        let f: GetUtilsFn = std::mem::transmute(*vt.add(9));
+        f(real, pipe, ver)
+    };
+    redirect_overlay_calls(utils, ver);
+    utils
+}
+
+/// An ISteamFriends or ISteamUtils (by either getter) gets its overlay calls
+/// answered by Aurora, when Aurora started this game.
+fn redirect_overlay_calls(iface: *mut c_void, ver: *const c_char) {
     if iface.is_null() || ver.is_null() || !aurora_ipc::enabled() {
         return;
     }
     let version = unsafe { CStr::from_ptr(ver) }.to_string_lossy();
-    if version.starts_with("SteamFriends") {
-        trace_log(format_args!("ISteamFriends {version:?}: overlay calls go to Aurora"));
+    if let Some(name) = friends_overlay::interface_of(&version) {
+        trace_log(format_args!("{name} {version:?}: overlay calls go to Aurora"));
         unsafe { friends_overlay::redirect(iface, &version) };
     }
 }
@@ -720,7 +737,6 @@ client_thunk!(ct_4, 4);
 client_thunk!(ct_5, 5);
 client_thunk!(ct_6, 6);
 client_thunk!(ct_7, 7);
-client_thunk!(ct_9, 9);
 client_thunk!(ct_10, 10);
 client_thunk!(ct_11, 11);
 client_thunk!(ct_13, 13);
@@ -770,7 +786,7 @@ const fn base_client_vtable() -> [*const c_void; 44] {
         ct_6 as *const c_void,
         ct_7 as *const c_void,
         my_get_friends as *const c_void,
-        ct_9 as *const c_void,
+        my_get_utils as *const c_void,
         ct_10 as *const c_void,
         ct_11 as *const c_void,
         my_get_generic as *const c_void,
