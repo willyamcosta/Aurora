@@ -2716,3 +2716,9 @@
 "Keyboard touchpad haptics" = "Retour haptique des pavés tactiles du clavier"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Légère vibration lors du passage sur les touches du clavier virtuel avec les pavés tactiles."
 "Imported launch options from Steam" = "Options de lancement importées depuis Steam"
+
+"Play {what}" = "Jouer {what}"
+"Choose how to start the game." = "Choisissez comment lancer le jeu."
+"Ask when starting game" = "Demander au lancement du jeu"
+"Selected launch option" = "Option de lancement sélectionnée"
+"What Play starts. With Ask, Aurora asks each time, like Steam." = "Ce que lance Jouer. Avec Demander, Aurora demande à chaque fois, comme Steam."

@@ -20,7 +20,7 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 
 /// Bump when [`parse_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
-const PARSE_VERSION: u32 = 1;
+const PARSE_VERSION: u32 = 2;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -417,6 +417,7 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
                             .and_then(|c| c.str("oslist"))
                             .unwrap_or_default()
                             .into(),
+                        beta_key: o.obj("config").and_then(|c| c.str("betakey")).unwrap_or_default().into(),
                     })
                 })
                 .collect()
@@ -577,6 +578,16 @@ mod tests {
         assert_eq!(app.name, "Team Fortress 2");
         assert_eq!(app.kind, "game");
         assert_eq!(app.launch[0].executable, "tf_win64.exe");
+    }
+
+    #[test]
+    fn launch_options_for_a_beta_branch_say_so() {
+        let text = r#""appinfo" { "common" { "name" "Game" "type" "Game" } "config" { "launch" {
+            "0" { "executable" "Game.exe" "description" "using Vulkan" "config" { "oslist" "windows" } }
+            "1" { "executable" "Game.console.exe" "config" { "oslist" "windows" "betakey" "dev" } } } } }"#;
+        let app = super::parse_app(1, text).unwrap();
+        let beta_keys: Vec<&str> = app.launch.iter().map(|o| o.beta_key.as_str()).collect();
+        assert_eq!(beta_keys, ["", "dev"]);
     }
 }
 

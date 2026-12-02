@@ -760,6 +760,7 @@ async fn online(
     macro_rules! launch_now {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
+            crate::launch_entry::start_run_with(app_id, args.entry);
             let app = st.apps.get(&app_id);
             let mode = app.map(|app| st.game_launch_mode(app, &install_dir, args.controller));
             if let Err(e) = launch::safe_connect_args(&args.connect) {
@@ -857,6 +858,7 @@ async fn online(
     macro_rules! launch_cloud {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
+            crate::launch_entry::start_run_with(app_id, args.entry);
             if let Err(e) = launch::safe_connect_args(&args.connect) {
                 sink(Event::Error(e));
             } else {
@@ -1007,7 +1009,15 @@ async fn online(
                     } else {
                         // Like Steam: subscribed Workshop items are downloaded
                         // (or updated) before the game starts, then cloud saves.
+                        crate::launch_entry::start_run_with(app_id, args.entry);
                         let sync = if let Some(app) = st.apps.get(&app_id) {
+                            if !st.running.contains_key(&app_id) && args.entry.is_none() && crate::launch_entry::selected_launch(app_id).is_none() {
+                                let choices = launch::launch_choices(app, &install_dir);
+                                if choices.len() > 1 {
+                                    sink(Event::LaunchChoice { app_id, install_dir, args, choices });
+                                    continue;
+                                }
+                            }
                             let mode = st.game_launch_mode(app, &install_dir, args.controller);
                             if !st.running.contains_key(&app_id) && launch::needs_anti_cheat_warning(app, &install_dir, &mode) {
                                 sink(Event::AntiCheatWarning { app_id, install_dir, args, skip_cloud: false });

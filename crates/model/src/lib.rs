@@ -364,7 +364,7 @@ impl OwnedApp {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LaunchOption {
     pub executable: String,
     pub arguments: String,
@@ -372,6 +372,10 @@ pub struct LaunchOption {
     pub description: String,
     /// Empty means any OS.
     pub os_list: String,
+    /// The beta branch this option is for (developer entries); empty for
+    /// everyone.
+    #[serde(default)]
+    pub beta_key: String,
 }
 
 impl LaunchOption {

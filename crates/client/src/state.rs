@@ -756,7 +756,7 @@ impl State {
                     }
                 }
             }
-            Event::AntiCheatWarning { app_id, .. } => {
+            Event::AntiCheatWarning { app_id, .. } | Event::LaunchChoice { app_id, .. } => {
                 if self.launching == Some(*app_id) {
                     self.launching = None;
                 }

@@ -3,7 +3,7 @@
 //! unavailable, compatible games can still use Aurora's steamclient or start
 //! without Steam features.
 
-use model::{AppId, OwnedApp};
+use model::{AppId, LaunchOption, OwnedApp};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
@@ -287,8 +287,18 @@ fn safe_install_rel(install_dir: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 fn executable(app: &OwnedApp, install_dir: &Path) -> Option<PathBuf> {
-    let opt = app.launch.iter().find(|o| o.runs_on_this_os() && !o.executable.is_empty())?;
+    let opt = crate::launch_entry::pick(app, LaunchOption::runs_on_this_os, crate::launch_entry::wanted(app.app_id))?;
     safe_install_rel(install_dir, &opt.executable)
+}
+
+/// The launch options a player can choose among for this game, as indices
+/// into its launch options: more than one means Play asks, unless one is
+/// selected (Steam's "Selected Launch Option").
+pub fn launch_choices(app: &OwnedApp, install_dir: &Path) -> Vec<usize> {
+    #[cfg(not(windows))]
+    return linux::launch_choices(app, install_dir);
+    #[allow(unreachable_code)]
+    crate::launch_entry::offered(app, LaunchOption::runs_on_this_os)
 }
 
 /// What [`LaunchMode::OfficialSteam`] names for DRM-wrapped games.
@@ -413,15 +423,24 @@ pub struct LaunchArgs {
     /// Per-game Steam Input override (`0` = default, `1` = enable, `2` = disable).
     #[serde(default)]
     pub controller: u8,
+    /// The launch option picked when Play asked (index into the game's
+    /// launch options); `None` starts the selected one.
+    #[serde(default)]
+    pub entry: Option<usize>,
 }
 
 impl LaunchArgs {
     pub fn user(user: impl Into<String>) -> Self {
-        Self { user: user.into(), connect: String::new(), controller: 0 }
+        Self { user: user.into(), ..Self::default() }
     }
 
     pub fn connect(connect: impl Into<String>) -> Self {
-        Self { user: String::new(), connect: connect.into(), controller: 0 }
+        Self { connect: connect.into(), ..Self::default() }
+    }
+
+    pub fn with_entry(mut self, entry: usize) -> Self {
+        self.entry = Some(entry);
+        self
     }
 
     pub fn with_controller(mut self, controller: u8) -> Self {
@@ -640,10 +659,7 @@ fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[St
         return Ok(cmd);
     }
     #[allow(unreachable_code)]
-    let opt = app
-        .launch
-        .iter()
-        .find(|o| o.runs_on_this_os() && !o.executable.is_empty())
+    let opt = crate::launch_entry::pick(app, LaunchOption::runs_on_this_os, crate::launch_entry::wanted(app.app_id))
         .ok_or_else(|| format!("{} has no launch option for this OS", app.name))?;
 
     let exe = safe_install_rel(install_dir, &opt.executable)
@@ -2672,17 +2688,32 @@ mod linux {
         o.executable.to_lowercase().ends_with(".exe") || o.executable.to_lowercase().ends_with(".bat")
     }
 
-    /// The Linux and the Windows launch options, if the game has them.
+    fn in_linux_build(o: &LaunchOption) -> bool {
+        o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o))
+    }
+
+    fn in_windows_build(o: &LaunchOption) -> bool {
+        o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o))
+    }
+
+    /// The Linux and the Windows launch options, if the game has them: the
+    /// one the player chose (see [`crate::launch_entry`]), else the first.
     fn builds(app: &OwnedApp) -> (Option<&LaunchOption>, Option<&LaunchOption>) {
-        let usable = |o: &&LaunchOption| !o.executable.is_empty();
-        let native = app.launch.iter().filter(usable).find(|o| o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o)));
-        let windows = app
-            .launch
-            .iter()
-            .filter(usable)
-            .find(|o| o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o)))
-            .or_else(|| app.launch.iter().filter(usable).find(|o| o.os_list.is_empty()));
+        let wanted = crate::launch_entry::wanted(app.app_id);
+        let native = crate::launch_entry::pick(app, in_linux_build, wanted);
+        let windows = crate::launch_entry::pick(app, in_windows_build, wanted)
+            .or_else(|| app.launch.iter().filter(|o| !o.executable.is_empty()).find(|o| o.os_list.is_empty()));
         (native, windows)
+    }
+
+    /// The options Play can choose among for the build that runs (Linux, or
+    /// Windows with Proton), as indices into the game's launch options.
+    pub fn launch_choices(app: &OwnedApp, install_dir: &Path) -> Vec<usize> {
+        match plan(app, install_dir) {
+            Ok(p) if p.uses_proton() => crate::launch_entry::offered(app, in_windows_build),
+            Ok(_) => crate::launch_entry::offered(app, in_linux_build),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// For the Compatibility menu: `None` if no Linux build is installed,
@@ -3340,11 +3371,36 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sir-crab-{}", std::process::id())).join("steamapps").join("common").join("Crab Game");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Crab Game.exe"), b"MZ").unwrap();
-        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: os.into() };
+        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), beta_key: String::new(), os_list: os.into() };
         let app = OwnedApp { app_id: 4_000_000_001, name: "Crab".into(), launch: vec![opt("Crab Game.exe", "windows"), opt("Crab Game.x86_64", "linux")], ..Default::default() };
         let plan = super::linux::plan(&app, &dir).expect("a plan");
         assert!(plan.uses_proton(), "{}", plan.describe());
         let _ = std::fs::remove_dir_all(dir.ancestors().nth(3).unwrap());
+    }
+
+    /// A game with one launch option per renderer: Play offers them all and
+    /// starts the one picked for this run, else the selected one, else the first.
+    #[cfg(not(windows))]
+    #[test]
+    fn play_starts_the_launch_option_the_player_chose() {
+        let dir = std::env::temp_dir().join(format!("sir-renderers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("game.sh"), b"#!/bin/sh\n").unwrap();
+        let option = |args: &str| model::LaunchOption { executable: "game.sh".into(), arguments: args.into(), os_list: "linux".into(), ..Default::default() };
+        let app = OwnedApp { app_id: 4_000_000_003, name: "Renderers".into(), launch: vec![option("--vulkan"), option("--opengl")], ..Default::default() };
+        let starts = |flag: &str| {
+            let cmd = super::linux::plan(&app, &dir).expect("a plan").command(&app, &dir);
+            cmd.get_args().any(|a| a == flag)
+        };
+        assert_eq!(super::launch_choices(&app, &dir), vec![0, 1]);
+        assert!(starts("--vulkan"));
+        crate::launch_entry::set_selected_launch(app.app_id, Some(1));
+        assert!(starts("--opengl"));
+        crate::launch_entry::start_run_with(app.app_id, Some(0));
+        assert!(starts("--vulkan"));
+        crate::launch_entry::start_run_with(app.app_id, None);
+        crate::launch_entry::set_selected_launch(app.app_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A game with both builds on disk (like BeamNG.drive): native unless
@@ -3357,7 +3413,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("BinLinux")).unwrap();
         std::fs::write(dir.join("Game.exe"), b"MZ").unwrap();
         std::fs::write(dir.join("BinLinux/Game.x64"), b"").unwrap();
-        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: os.into() };
+        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), beta_key: String::new(), os_list: os.into() };
         // An app id no real Steam config maps a tool to.
         let app = OwnedApp { app_id: 4_000_000_123, name: "Both".into(), launch: vec![opt("Game.exe", "windows"), opt("BinLinux/Game.x64", "linux")], ..Default::default() };
         let runs_native = || linux::plan(&app, &dir).is_ok_and(|p| !p.uses_proton());
@@ -3385,7 +3441,7 @@ mod tests {
             app_id: 4_000_000_221,
             launch: vec![model::LaunchOption {
                 executable: executable.into(),
-                os_list: os.into(),
+                beta_key: String::new(), os_list: os.into(),
                 arguments: String::new(),
                 working_dir: String::new(),
                 description: String::new(),
@@ -3505,7 +3561,7 @@ mod tests {
         std::fs::write(dir.join("game.exe"), pe_with_sections(&[".text", ".bind"])).unwrap();
         let app = OwnedApp {
             app_id: 1234567,
-            launch: vec![model::LaunchOption { executable: "game.exe".into(), os_list: "windows".into(), arguments: String::new(), working_dir: String::new(), description: String::new() }],
+            launch: vec![model::LaunchOption { executable: "game.exe".into(), beta_key: String::new(), os_list: "windows".into(), arguments: String::new(), working_dir: String::new(), description: String::new() }],
             ..Default::default()
         };
         assert_eq!(mode(&app, &dir), LaunchMode::HeadlessHost { steam_drm: true });
@@ -3715,7 +3771,7 @@ mod tests {
             app_id: 1,
             name: "Test".into(),
             categories,
-            launch: vec![model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: "windows".into() }],
+            launch: vec![model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), beta_key: String::new(), os_list: "windows".into() }],
             ..Default::default()
         }
     }
@@ -3894,7 +3950,7 @@ mod tests {
                 arguments: String::new(),
                 working_dir: String::new(),
                 description: String::new(),
-                os_list: "linux".into(),
+                beta_key: String::new(), os_list: "linux".into(),
             }],
             ..Default::default()
         };
@@ -3905,7 +3961,7 @@ mod tests {
             "-mono-assembly-path=/tmp/evil".into(),
             "+exec autoexec.cfg".into(),
         ] {
-            let args = LaunchArgs { user: "-novid".into(), connect: payload.clone(), controller: 0 };
+            let args = LaunchArgs { user: "-novid".into(), connect: payload.clone(), controller: 0, entry: None };
             assert!(spawn(&test_app, &dir, &args, None).is_err(), "spawn must fail closed for {payload}");
             assert!(spawn_with_steamclient(&test_app, &dir, &args, "127.0.0.1:1:tok", "acct", None, None, false).is_err());
             assert!(run_through_steam(480, &args, 1, false, || {}).unwrap_err().contains("refusing launch"));
@@ -3919,6 +3975,7 @@ mod tests {
             user: format!("SAFE_VAR=ok '{}' %command% -novid", good_wrap.display()),
             connect: "+connect 127.0.0.1:27015 +password pass123".into(),
             controller: 0,
+            entry: None,
         };
         let mut child = spawn(&test_app, &dir, &ok_args, None).unwrap();
         assert!(child.wait().unwrap().success());
@@ -4062,7 +4119,7 @@ mod dry_run {
         let app = model::OwnedApp {
             app_id,
             name: "dry run".into(),
-            launch: vec![model::LaunchOption { executable: exe, arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: "windows".into() }],
+            launch: vec![model::LaunchOption { executable: exe, arguments: String::new(), working_dir: String::new(), description: String::new(), beta_key: String::new(), os_list: "windows".into() }],
             ..Default::default()
         };
         println!("mode: {:?}", super::mode(&app, &dir));

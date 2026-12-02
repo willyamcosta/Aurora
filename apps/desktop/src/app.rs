@@ -87,6 +87,10 @@ pub struct Prefs {
     /// Linux: a Proton forced for single games (their Manage menu).
     #[serde(default)]
     pub proton_per_app: std::collections::BTreeMap<model::AppId, String>,
+    /// The launch option Play starts, for games that have several (Steam's
+    /// "Selected Launch Option"); games not listed ask.
+    #[serde(default)]
+    pub selected_launch_option: std::collections::BTreeMap<model::AppId, usize>,
     /// Games whose first-launch anti-cheat warning was accepted.
     pub anti_cheat_acknowledged: BTreeSet<model::AppId>,
     /// Linux: compile a game's shaders before it starts (Settings > Downloads).
@@ -175,6 +179,7 @@ impl Default for Prefs {
             drm_host_ack: false,
             proton_override: None,
             proton_per_app: Default::default(),
+            selected_launch_option: Default::default(),
             anti_cheat_acknowledged: BTreeSet::new(),
             precompile_shaders: true,
             gameplay_downloads: false,
@@ -273,6 +278,8 @@ pub struct SteamApp {
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
     anti_cheat_notices: VecDeque<AntiCheatNotice>,
+    /// Launches waiting for the player to pick a launch option.
+    launch_choices: VecDeque<crate::launch_choice::LaunchChoice>,
     /// Links waiting for sign-in to finish.
     pending_links: Vec<String>,
     /// Main window is hidden in the tray.
@@ -409,6 +416,7 @@ impl SteamApp {
         }));
         client::set_proton_override(prefs.proton_override.clone());
         client::set_app_protons(prefs.proton_per_app.clone());
+        client::set_selected_launches(prefs.selected_launch_option.clone());
         client::set_anti_cheat_acknowledged(prefs.anti_cheat_acknowledged.clone());
         client::set_gameplay_downloads(prefs.gameplay_downloads);
         client::set_controller_settings(prefs.controller.clone());
@@ -485,6 +493,7 @@ impl SteamApp {
             links: crate::links::listen(cc.egui_ctx.clone()),
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
+            launch_choices: VecDeque::new(),
             pending_links: link.into_iter().collect(),
             hidden: false,
             tray_restore_retry_at: None,
@@ -599,6 +608,7 @@ impl SteamApp {
                 }
                 Event::LoggedOut { reason } => {
                     self.anti_cheat_notices.clear();
+                    self.launch_choices.clear();
                     if !self.bigpicture.system.is_steam_deck() {
                         self.bigpicture.leave(ctx);
                     }
@@ -631,6 +641,17 @@ impl SteamApp {
                     if self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Group(*gid)) {
                         self.friends_window.chat = None;
                         self.friends_window.group_ui.chat_id = None;
+                    }
+                }
+                Event::LaunchChoice { app_id, install_dir, args, choices } => {
+                    if !self.launch_choices.iter().any(|c| c.app_id == *app_id) {
+                        self.launch_choices.push_back(crate::launch_choice::LaunchChoice {
+                            app_id: *app_id,
+                            install_dir: install_dir.clone(),
+                            args: args.clone(),
+                            choices: choices.clone(),
+                            picked: 0,
+                        });
                     }
                 }
                 Event::AntiCheatWarning { app_id, install_dir, args, skip_cloud } => {
@@ -887,6 +908,7 @@ impl SteamApp {
         }
         self.prefs.proton_override = client::proton_override();
         self.prefs.proton_per_app = client::app_protons();
+        self.prefs.selected_launch_option = client::selected_launches();
         self.prefs.gameplay_downloads = client::gameplay_downloads();
         self.prefs.controller = client::controller_settings();
         self.prefs.controller_bindings = client::app_bindings();
@@ -1000,6 +1022,25 @@ impl SteamApp {
         }
         sync_texture(ctx, &mut self.bg_tex, bg_path.as_deref(), bg_wrap, "theme-bg");
         sync_texture(ctx, &mut self.logo_tex, logo_path.as_deref(), egui::TextureWrapMode::ClampToEdge, "theme-logo");
+    }
+
+    fn launch_choice_prompt(&mut self, ctx: &egui::Context) {
+        let Some(notice) = self.launch_choices.front_mut() else { return };
+        let Some(app) = self.state.apps.as_ref().and_then(|apps| apps.get(&notice.app_id)) else {
+            self.launch_choices.pop_front();
+            return;
+        };
+        let labels = crate::launch_choice::labels(app, &notice.choices);
+        let Some(answer) = crate::launch_choice::ask(ctx, &self.prefs.theme, &app.name, &labels, notice) else { return };
+        let crate::launch_choice::LaunchChoice { app_id, install_dir, args, .. } = self.launch_choices.pop_front().unwrap();
+        match answer {
+            crate::launch_choice::Answer::Play(entry) => self.client.send(Command::Launch { app_id, install_dir, args: args.with_entry(entry) }),
+            crate::launch_choice::Answer::Cancel => {
+                if self.launch_popup.as_ref().is_some_and(|popup| popup.app_id == app_id) {
+                    self.launch_popup = None;
+                }
+            }
+        }
     }
 
     fn anti_cheat_notice(&mut self, ctx: &egui::Context) {
@@ -1340,7 +1381,7 @@ impl eframe::App for SteamApp {
             return;
         }
         self.handle_links(ctx, frame, &mut actions);
-        if !self.anti_cheat_notices.is_empty() && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true))) {
+        if (!self.anti_cheat_notices.is_empty() || !self.launch_choices.is_empty()) && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true))) {
             self.show_window(ctx, frame, None);
         }
         if frame.is_window_attached() || self.tray.available() {
@@ -1521,7 +1562,7 @@ impl eframe::App for SteamApp {
         let launch_dialog = signed_in_now && self.registry.with_ext::<crate::builtin::library::Library, _>(
             "library", env, |lib, _| lib.launch_dialog_pending(),
         ).unwrap_or(false);
-        let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty();
+        let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty() || !self.launch_choices.is_empty();
         self.bigpicture.launch_dialog = launch_dialog;
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
@@ -1782,6 +1823,7 @@ impl eframe::App for SteamApp {
         };
         if signed_in {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs(ui, cx));
+            self.launch_choice_prompt(&ctx);
             self.anti_cheat_notice(&ctx);
         }
         let env = Env {

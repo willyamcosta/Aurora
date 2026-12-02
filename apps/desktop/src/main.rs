@@ -11,6 +11,7 @@ mod friends_window;
 mod image_cache;
 mod sized_images;
 mod ingame;
+mod launch_choice;
 mod launch_popup;
 mod links;
 mod login;
