@@ -1511,7 +1511,7 @@ pub fn run_through_host(
     ignore_physical_pads: bool,
     started: impl FnOnce(),
 ) -> Result<(), String> {
-    run_through_host_cancellable(app, install_dir, args, account, token, steam_id, model::PersonaState::Online, overlay, ignore_physical_pads, None, started, |_| {})
+    run_through_host_cancellable(app, install_dir, args, account, token, steam_id, model::PersonaState::Online, overlay, None, ignore_physical_pads, None, started, |_| {})
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1524,6 +1524,7 @@ pub(crate) fn run_through_host_cancellable(
     steam_id: u64,
     persona: model::PersonaState,
     overlay: Option<(u16, &str)>,
+    host_ipc: Option<&str>,
     ignore_physical_pads: bool,
     stop: Option<&std::sync::atomic::AtomicBool>,
     started: impl FnOnce(),
@@ -1647,7 +1648,7 @@ pub(crate) fn run_through_host_cancellable(
         Some(mask) => tracing::info!("controllers: headless launch, native XInput slot mask {mask:#06b} (bit 0 = player 1)"),
         None => tracing::warn!("controllers: headless launch, XInputGetState unavailable"),
     }
-    let game = spawn_for_host(app, install_dir, &args.user, &connect, account, overlay, ignore_physical_pads);
+    let game = spawn_for_host(app, install_dir, &args.user, &connect, account, overlay, host_ipc, ignore_physical_pads);
     let child = match game {
         Ok(c) => c,
         Err(e) => {
@@ -1692,6 +1693,7 @@ fn spawn_for_host(
     connect: &[String],
     account: &str,
     overlay: Option<(u16, &str)>,
+    host_ipc: Option<&str>,
     ignore_physical_pads: bool,
 ) -> Result<Child, String> {
     let opts = UserOptions::parse(user_args);
@@ -1707,10 +1709,10 @@ fn spawn_for_host(
     #[cfg(target_os = "linux")]
     {
         apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
-        apply_html_shim_env(&mut cmd, app, install_dir);
+        apply_html_shim_env(&mut cmd, app, install_dir, host_ipc);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = overlay;
+    let _ = (overlay, host_ipc);
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
 }
 
@@ -1858,25 +1860,36 @@ fn apply_html_shim_env_with(cmd: &mut Command, lib: &Path) {
             cmd.env("PRESSURE_VESSEL_FILESYSTEMS_RO", pv_ro);
         }
     }
-    tracing::info!("enabling headless ISteamHTMLSurface shim ({})", canon_lib.display());
+    tracing::info!("enabling headless Steam shim ({})", canon_lib.display());
+}
+
+/// Whether the headless shim goes into a game on Valve's engine: it completes
+/// HTML surface browsers for games that use one, and brings the game's overlay
+/// requests ("open profile", "invite friends") to Aurora's overlay.
+#[cfg(any(target_os = "linux", test))]
+fn wants_headless_shim(setting: Option<&str>, wants_overlay_requests: bool, uses_html: impl FnOnce() -> bool) -> bool {
+    match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => wants_overlay_requests || uses_html(),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn apply_html_shim_env(cmd: &mut Command, app: &OwnedApp, install_dir: &Path) {
-    match std::env::var("AURORA_HTML_SHIM").as_deref() {
-        Ok("0") => return,
-        Ok("1") => {}
-        _ => {
-            if !launch_exe(app, install_dir).is_some_and(|exe| uses_steam_html_surface(&exe)) {
-                return;
-            }
-        }
+fn apply_html_shim_env(cmd: &mut Command, app: &OwnedApp, install_dir: &Path, host_ipc: Option<&str>) {
+    let setting = std::env::var("AURORA_HTML_SHIM").ok();
+    let uses_html = || launch_exe(app, install_dir).is_some_and(|exe| uses_steam_html_surface(&exe));
+    if !wants_headless_shim(setting.as_deref(), host_ipc.is_some(), uses_html) {
+        return;
     }
     let Some(lib) = html_shim_lib() else {
-        tracing::warn!("headless ISteamHTMLSurface shim unavailable: libaurora_htmlsurface.so not found beside aurora executable");
+        tracing::warn!("headless Steam shim unavailable: libaurora_htmlsurface.so not found beside aurora executable");
         return;
     };
     apply_html_shim_env_with(cmd, &lib);
+    if let Some(ipc) = host_ipc {
+        cmd.env("AURORA_HOST_IPC", ipc);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3455,6 +3468,16 @@ mod tests {
         assert!(!has_steam_drm(&dir.join("missing.exe")));
         assert_eq!(pe_is_64bit(&wrapped), Some(true));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_headless_shim_also_carries_overlay_requests() {
+        let no_html = || false;
+        assert!(wants_headless_shim(None, true, no_html), "overlay requests alone");
+        assert!(wants_headless_shim(None, false, || true), "HTML surface alone");
+        assert!(!wants_headless_shim(None, false, no_html));
+        assert!(!wants_headless_shim(Some("0"), true, || true), "turned off");
+        assert!(wants_headless_shim(Some("1"), false, no_html), "forced on");
     }
 
     #[cfg(target_os = "linux")]

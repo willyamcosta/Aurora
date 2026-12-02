@@ -16,6 +16,9 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod aurora_ipc;
+mod friends_overlay;
+
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::OpenOptions;
@@ -625,7 +628,38 @@ unsafe extern "C" fn my_get_generic(
     unsafe {
         let vt = *(real as *const *const *const c_void);
         let f: GetGenericFn = std::mem::transmute(*vt.add(12));
+        let iface = f(real, user, pipe, ver);
+        redirect_friends(iface, ver);
+        iface
+    }
+}
+
+/// GetISteamFriends (slot 8 in every ISteamClient version): Valve's object,
+/// with its overlay calls sent to Aurora (see `friends_overlay`).
+unsafe extern "C" fn my_get_friends(self_: *mut c_void, user: i32, pipe: i32, ver: *const c_char) -> *mut c_void {
+    let real = unsafe { real_client(self_) };
+    if real.is_null() {
+        return std::ptr::null_mut();
+    }
+    let friends = unsafe {
+        let vt = *(real as *const *const *const c_void);
+        let f: GetGenericFn = std::mem::transmute(*vt.add(8));
         f(real, user, pipe, ver)
+    };
+    redirect_friends(friends, ver);
+    friends
+}
+
+/// An ISteamFriends (by either getter) gets its overlay calls sent to Aurora,
+/// when Aurora started this game.
+fn redirect_friends(iface: *mut c_void, ver: *const c_char) {
+    if iface.is_null() || ver.is_null() || !aurora_ipc::enabled() {
+        return;
+    }
+    let version = unsafe { CStr::from_ptr(ver) }.to_string_lossy();
+    if version.starts_with("SteamFriends") {
+        trace_log(format_args!("ISteamFriends {version:?}: overlay calls go to Aurora"));
+        unsafe { friends_overlay::redirect(iface, &version) };
     }
 }
 
@@ -686,7 +720,6 @@ client_thunk!(ct_4, 4);
 client_thunk!(ct_5, 5);
 client_thunk!(ct_6, 6);
 client_thunk!(ct_7, 7);
-client_thunk!(ct_8, 8);
 client_thunk!(ct_9, 9);
 client_thunk!(ct_10, 10);
 client_thunk!(ct_11, 11);
@@ -736,7 +769,7 @@ const fn base_client_vtable() -> [*const c_void; 44] {
         ct_5 as *const c_void,
         ct_6 as *const c_void,
         ct_7 as *const c_void,
-        ct_8 as *const c_void,
+        my_get_friends as *const c_void,
         ct_9 as *const c_void,
         ct_10 as *const c_void,
         ct_11 as *const c_void,

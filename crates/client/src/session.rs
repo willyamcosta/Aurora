@@ -3318,6 +3318,8 @@ impl Online {
                 };
                 #[cfg(windows)]
                 let overlay: Option<(u16, String)> = None;
+                // The headless shim brings the game's overlay requests here.
+                let host_ipc = overlay.as_ref().map(|(_, tok)| self.ipc.env_value(tok));
                 let needs_vpad = launch::needs_aurora_input_route(app_id, args.controller);
                 let ctrl_override = crate::pads::effective_controller_override(app_id, args.controller);
                 let include_xbox = ctrl_override == 1
@@ -3348,9 +3350,10 @@ impl Online {
                 tokio::task::spawn_blocking(move || {
                     let started = || sink(Event::GameStarted { app_id });
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
+                    let host_ipc = host_ipc.as_deref();
                     let overlay_sink = sink.clone();
                     let profile = move |target: SteamId| overlay_sink(Event::GameOverlay { app_id, dialog: "user:steamid".into(), target: target.to_string() });
-                    let cloud_dir = match launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, vpad_started, Some(&stop_flag), started, profile) {
+                    let cloud_dir = match launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, host_ipc, vpad_started, Some(&stop_flag), started, profile) {
                         Ok(()) if !steam_drm => Some(dir2),
                         Ok(()) => None,
                         Err(e) => {
@@ -3857,6 +3860,18 @@ impl Online {
                 }
             }
             Request::Overlay { dialog, target } => {
+                // The invite dialog says what to invite to: its lobby, or the
+                // join string of a match (games on Valve's engine report them
+                // nowhere else).
+                // The one it names replaces the other, which may be stale.
+                if let Some(context) = invite_context(&dialog, &target) {
+                    let (lobby, connect) = match context {
+                        InviteContext::Lobby(lobby) => (Some(lobby), None),
+                        InviteContext::Connect(connect) => (None, Some(connect)),
+                    };
+                    _sink(Event::GameLobby { app_id, lobby });
+                    _sink(Event::GameConnect { app_id, connect });
+                }
                 _sink(Event::GameOverlay { app_id, dialog, target });
                 let _ = reply.send(Reply::Ok);
             }
@@ -4527,10 +4542,30 @@ async fn reload_family(gate: &tokio::sync::Mutex<()>, conn: &Connection, sink: &
     sink(Event::Family { steam_id: me, result: r });
 }
 
+#[derive(Debug, PartialEq)]
+enum InviteContext {
+    Lobby(u64),
+    Connect(String),
+}
+
+/// What a game's invite dialog request invites to.
+fn invite_context(dialog: &str, target: &str) -> Option<InviteContext> {
+    match dialog {
+        "invite" => target.parse().ok().filter(|l| *l != 0).map(InviteContext::Lobby),
+        "invite_connect" => Some(target.trim()).filter(|c| !c.is_empty()).map(|c| InviteContext::Connect(c.to_string())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod invite_tests {
     #[test]
     fn connect_strings() {
+        use super::{InviteContext, invite_context};
+        assert_eq!(invite_context("invite", "109775243904435019"), Some(InviteContext::Lobby(109775243904435019)));
+        assert_eq!(invite_context("invite", "0"), None);
+        assert_eq!(invite_context("invite_connect", " +connect 1.2.3.4 "), Some(InviteContext::Connect("+connect 1.2.3.4".into())));
+        assert_eq!(invite_context("user:steamid", "1"), None);
         assert_eq!(super::lobby_of("+connect_lobby 109775243904435019"), 109775243904435019);
         assert_eq!(super::lobby_of("-dev +connect 1.2.3.4"), 0);
         assert_eq!(super::invite_link(477160, "+connect_lobby 5"), "steam://run/477160//+connect_lobby%205");

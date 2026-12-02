@@ -1379,6 +1379,15 @@ pub fn steam_ui_language() -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reads_overlay_requests_from_the_headless_shim() {
+        // The exact line crates/html_shim/src/aurora_ipc.rs writes.
+        let line = "{\"token\":\"tok\",\"pid\":9,\"req\":{\"t\":\"Overlay\",\"dialog\":\"user:steamid\",\"target\":\"say \\\"hi\\\"\\u000a\"}}";
+        let env: protocol::Envelope = serde_json::from_str(line).unwrap();
+        assert_eq!(env.token, "tok");
+        assert!(matches!(env.req, Request::Overlay { ref dialog, ref target } if dialog == "user:steamid" && target == "say \"hi\"\n"));
+    }
+
     /// Binary KeyValues writer for test schemas.
     fn kv(obj: &vdf::Obj, out: &mut Vec<u8>) {
         for (k, v) in obj.iter() {
