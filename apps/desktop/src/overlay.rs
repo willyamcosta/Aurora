@@ -1317,7 +1317,7 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     steam_pages_window(app, &ctx, t, actions);
     crate::builtin::group_chat::modals(&ctx, t, &app.state, &app.client, &mut app.overlay.group_ui);
     crate::builtin::chat_render::show_lightbox(&ctx, t);
-    if active && ctx.embed_viewports() {
+    if draws_own_cursor(active, ctx.embed_viewports(), app.overlay.ingame.as_ref().is_some_and(|s| s.os_cursor)) {
         software_cursor(&ctx);
     }
     if app.overlay.notes_dirty.is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(1)) {
@@ -2026,6 +2026,12 @@ fn chat_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut
     }
 }
 
+/// The in-game overlay draws its own arrow only where the system cursor is
+/// hidden (by the game), so there is never a second one.
+fn draws_own_cursor(active: bool, in_game: bool, os_cursor: bool) -> bool {
+    active && in_game && !os_cursor
+}
+
 /// Draw a crisp software arrow cursor inside the in-game overlay so games that
 /// hide the OS/X11 cursor (like Helldivers 2) still show a visible pointer.
 fn software_cursor(ctx: &egui::Context) {
@@ -2341,4 +2347,17 @@ fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
                 ui.add_space(6.0);
             }
         });
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::draws_own_cursor;
+
+    #[test]
+    fn the_overlay_draws_an_arrow_only_where_the_game_hid_the_cursor() {
+        assert!(draws_own_cursor(true, true, false), "the game hid the system cursor");
+        assert!(!draws_own_cursor(true, true, true), "the system cursor already shows");
+        assert!(!draws_own_cursor(true, false, false), "the window overlay has the system cursor");
+        assert!(!draws_own_cursor(false, true, false), "closed overlay");
+    }
 }

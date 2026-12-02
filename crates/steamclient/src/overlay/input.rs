@@ -122,6 +122,7 @@ unsafe fn apply_capture(hwnd: HWND, open: bool) {
             SHOWN.store(n + 1, Ordering::Relaxed);
             GAME_SHOW_DELTA.store(0, Ordering::Relaxed);
             set_cursor_shape();
+            super::tell_app(wire::FromGame::CursorShown(true));
             // The pointer starts where it is now.
             let mut c = p;
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut c);

@@ -875,6 +875,13 @@ fn window_has_focus(x11: &X11, dpy: *mut Display, win: Window, shield: Window) -
     window_has_focus_with(win, shield, focus, |w| query_parent(x11, dpy, w))
 }
 
+/// The system cursor shows while the overlay is open only when our pointer
+/// grab (with its arrow cursor) took; if the game holds the grab, its cursor
+/// stays as the game left it, usually hidden.
+fn cursor_shown(ptr_grabbed: bool, arrow_cursor: Cursor) -> bool {
+    ptr_grabbed && arrow_cursor != 0
+}
+
 unsafe fn create_shield(x11: &X11, dpy: *mut Display, win: Window, win_w: u32, win_h: u32, arrow_cursor: Cursor) -> Window {
     let (Some(create_fn), Some(map_fn)) = (x11.XCreateWindow, x11.XMapRaised) else {
         return 0;
@@ -1177,10 +1184,18 @@ fn input_loop() {
         let mut xi2_saw_raw_ptr = false;
         let mut ticks = 0u32;
         let mut unfocused_checks = 0u32;
+        let mut cursor_said: Option<bool> = None;
 
         while shared().is_open() && !shared().is_shutdown() {
             refresh_keys(&mut cur_ov, &mut cur_sh);
             ticks = ticks.wrapping_add(1);
+            // Our grab shows the arrow cursor; without it the game's (often
+            // hidden) cursor stays, and the app draws one of its own.
+            let shown = cursor_shown(ptr_grabbed, arrow_cursor);
+            if cursor_said != Some(shown) {
+                shared().send(crate::wire::FromGame::CursorShown(shown));
+                cursor_said = Some(shown);
+            }
 
             // Transition cleanly if the game switched to a native Wayland surface.
             if SURFACE_IS_WAYLAND.load(Ordering::Relaxed) && ACTIVE_WINDOW.load(Ordering::Relaxed) == 0 {
@@ -1604,6 +1619,13 @@ mod tests {
                 Input::Leave,
             ]
         );
+    }
+
+    #[test]
+    fn the_system_cursor_shows_only_under_our_grab() {
+        assert!(cursor_shown(true, 68));
+        assert!(!cursor_shown(false, 68), "the game holds the pointer");
+        assert!(!cursor_shown(true, 0), "no arrow cursor to show");
     }
 
     #[test]
