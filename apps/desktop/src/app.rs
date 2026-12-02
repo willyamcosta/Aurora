@@ -262,6 +262,9 @@ pub struct SteamApp {
     /// A window size asked for but not reached yet: (size, resizable, frames
     /// waited).
     pending_size: Option<([f32; 2], bool, u32)>,
+    /// The window left a stage the user could maximize, so it may still be
+    /// maximized while `pending_size` is reached.
+    may_unmaximize: bool,
     /// True once the current window mode has been clamped against `monitor_size`.
     monitor_clamped: bool,
     /// Last `ViewportCommand::IMEAllowed` state sent to suppress OS virtual keyboards while Aurora's OSK is active.
@@ -476,6 +479,7 @@ impl SteamApp {
             last_frame: None,
             center_window: None,
             pending_size: None,
+            may_unmaximize: false,
             monitor_clamped: false,
             last_ime_allowed: None,
             tray: crate::tray::Tray::new(cc),
@@ -1564,7 +1568,8 @@ impl eframe::App for SteamApp {
             self.center_window = None;
             self.monitor_clamped = false;
         } else if self.window_mode != Some(mode) {
-            self.window_mode = Some(mode);
+            let previous = self.window_mode.replace(mode);
+            self.may_unmaximize = matches!(previous, Some(WindowMode::Main | WindowMode::DeckPreview | WindowMode::Small));
             let (base_size, base_min, resizable) = match mode {
                 WindowMode::Main => ([1440.0, 900.0], [900.0, 580.0], true),
                 // `--steam-deck=window` previews Steam Deck's native 1280×800 geometry.
@@ -1603,7 +1608,9 @@ impl eframe::App for SteamApp {
                 self.center_window = None;
                 self.pending_size = None;
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                if self.may_unmaximize {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
                 self.pending_size = Some((size, resizable, 0));
                 // Restore a saved main-window position, else center once the
@@ -1660,10 +1667,10 @@ impl eframe::App for SteamApp {
                 }
                 self.pending_size = None;
             } else {
-                if maximized {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                } else if tries % 10 == 9 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+                match crate::window_fit::size_retry(tries, maximized, self.may_unmaximize) {
+                    crate::window_fit::SizeRetry::Unmaximize => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false)),
+                    crate::window_fit::SizeRetry::Resize => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into())),
+                    crate::window_fit::SizeRetry::Wait => {}
                 }
                 self.pending_size = Some((size, resizable, tries + 1));
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));

@@ -25,6 +25,7 @@ mod tray;
 #[cfg(target_os = "linux")]
 mod tray_linux;
 mod updater;
+mod window_fit;
 #[cfg(target_os = "linux")]
 mod wayland_activate;
 
