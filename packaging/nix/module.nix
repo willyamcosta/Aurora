@@ -17,6 +17,24 @@ in
       description = "The unwrapped Aurora package; the module runs it inside {option}`programs.aurora.steamRun`.";
     };
 
+    steamclient = {
+      enable = lib.mkEnableOption "Aurora's steamclient DLLs for Proton games" // {
+        default = true;
+      };
+
+      package64 = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = "The 64-bit steamclient DLL package.";
+      };
+
+      package32 = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = "The optional 32-bit steamclient DLL package.";
+      };
+    };
+
     steamRun = lib.mkOption {
       type = lib.types.package;
       default = if steamCfg.enable then steamCfg.package.run else steamCfg.package.run-free;
@@ -38,7 +56,10 @@ in
       type = lib.types.package;
       readOnly = true;
       default = pkgs.callPackage ./fhs.nix {
-        aurora-unwrapped = cfg.package;
+        aurora-unwrapped = cfg.package.override {
+          steamclient64 = if cfg.steamclient.enable then cfg.steamclient.package64 else null;
+          steamclient32 = if cfg.steamclient.enable then cfg.steamclient.package32 else null;
+        };
         steam-run-free = cfg.steamRun;
       };
       defaultText = lib.literalMD "{option}`programs.aurora.package` wrapped with {option}`programs.aurora.steamRun`";

@@ -15,13 +15,28 @@
       auroraPackages =
         pkgs:
         let
+          steamclientFor =
+            cross: target: dllName:
+            cross.callPackage ./packaging/nix/steamclient.nix {
+              inherit
+                src
+                version
+                target
+                dllName
+                ;
+              cargoLockFile = ./Cargo.lock;
+            };
+          steamclient64 =
+            steamclientFor pkgs.pkgsCross.mingw-msvcrt-x86_64 "x86_64-pc-windows-gnu"
+              "steamclient64";
           aurora-unwrapped = pkgs.callPackage ./packaging/nix/package.nix {
             inherit src version;
             cargoLockFile = ./Cargo.lock;
+            inherit steamclient64;
           };
         in
         {
-          inherit aurora-unwrapped;
+          inherit aurora-unwrapped steamclient64;
           aurora = pkgs.callPackage ./packaging/nix/fhs.nix { inherit aurora-unwrapped; };
         };
     in
@@ -51,6 +66,9 @@
           programs.aurora.package =
             lib.mkDefault
               self.packages.${pkgs.stdenv.hostPlatform.system}.aurora-unwrapped;
+          programs.aurora.steamclient.package64 =
+            lib.mkDefault
+              self.packages.${pkgs.stdenv.hostPlatform.system}.steamclient64;
         };
 
       checks = forAllSystems (pkgs: import ./packaging/nix/checks.nix { inherit pkgs self nixpkgs; });

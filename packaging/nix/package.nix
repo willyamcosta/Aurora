@@ -31,6 +31,8 @@
   glib,
   sdl3,
   ffmpeg-headless,
+  steamclient64 ? null,
+  steamclient32 ? null,
 }:
 let
   # Loaded with dlopen (winit, glow, cpal, and aurora-html-helper's GTK
@@ -55,6 +57,11 @@ rustPlatform.buildRustPackage {
   inherit version src;
 
   cargoLock.lockFile = cargoLockFile;
+
+  env = {
+    CARGO_PROFILE_RELEASE_LTO = "off";
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
+  };
 
   cargoBuildFlags = [
     "-p"
@@ -92,9 +99,6 @@ rustPlatform.buildRustPackage {
 
   # aurora finds steamhost, the overlay layer, the html shim and libSDL3 beside
   # its own (symlink-resolved) executable, so they share one directory.
-  # Upstream's Linux bundle may also carry the Windows steamclient DLLs
-  # (cross-built with mingw); without them Proton games that would use
-  # Aurora's own Steam Input route use the headless Steam host instead.
   postInstall = ''
     appdir=$out/libexec/aurora
     mkdir -p $appdir
@@ -102,6 +106,12 @@ rustPlatform.buildRustPackage {
     mv $out/lib/*.so $appdir/
     rmdir $out/lib
     ln -s ${sdl3}/lib/libSDL3.so.0 $appdir/libSDL3.so.0
+    ${lib.optionalString (
+      steamclient64 != null
+    ) "ln -s ${steamclient64}/lib/steamclient64.dll $appdir/steamclient64.dll"}
+    ${lib.optionalString (
+      steamclient32 != null
+    ) "ln -s ${steamclient32}/lib/steamclient32.dll $appdir/steamclient32.dll"}
 
     makeWrapper $appdir/aurora $out/bin/aurora \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibs} \
@@ -123,7 +133,9 @@ rustPlatform.buildRustPackage {
     })
   ];
 
-  passthru = { inherit runtimeLibs; };
+  passthru = {
+    inherit runtimeLibs steamclient64 steamclient32;
+  };
 
   meta = {
     description = "Fast, lightweight native Steam client written in Rust";
