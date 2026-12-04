@@ -860,14 +860,18 @@ fn comments(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, id: u64, crea
     }
     for c in &data.items {
         ui.horizontal_top(|ui| {
-            match &c.avatar {
+            let avatar = match &c.avatar {
                 Some(u) => w::avatar(ui, t, u, 34.0, None),
                 None => w::avatar(ui, t, &model::art::avatar(None), 34.0, None),
             };
+            let persona = io.state.persona(c.author);
+            crate::friend_game::context_menu(&avatar, t, io.state, &persona, &mut io.actions);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Label::new(w::text_semibold(&c.name, 13.0, t.text)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let name = ui.add(egui::Label::new(w::text_semibold(&c.name, 13.0, t.text)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    crate::friend_game::context_menu(&name, t, io.state, &persona, &mut io.actions);
+                    if name.clicked() {
                         io.go(View::Page("profile".into(), Some(c.author.to_string())));
                     }
                     ui.label(w::text(ui::ago(c.time), 11.5, t.text_faint));
@@ -1092,7 +1096,9 @@ pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, 
     let p = io.state.persona(user);
     ui.add_space(16.0);
     ui.horizontal(|ui| {
-        if w::avatar(ui, t, &model::art::avatar(p.avatar_hash.as_deref()), 48.0, None).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        let avatar = w::avatar(ui, t, &model::art::avatar(p.avatar_hash.as_deref()), 48.0, None).on_hover_cursor(egui::CursorIcon::PointingHand);
+        crate::friend_game::context_menu(&avatar, t, io.state, &p, &mut io.actions);
+        if avatar.clicked() {
             io.go(View::Page("profile".into(), Some(user.to_string())));
         }
         ui.vertical(|ui| {

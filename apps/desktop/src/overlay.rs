@@ -1315,7 +1315,7 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     controller_window(app, &ctx, t, actions);
     community_window(app, &ctx, t, actions);
     steam_pages_window(app, &ctx, t, actions);
-    crate::builtin::group_chat::modals(&ctx, t, &app.state, &app.client, &mut app.overlay.group_ui);
+    crate::builtin::group_chat::modals(&ctx, t, &app.state, &app.client, &mut app.overlay.group_ui, actions);
     crate::builtin::chat_render::show_lightbox(&ctx, t);
     if active && ctx.embed_viewports() {
         software_cursor(&ctx);
@@ -1942,22 +1942,19 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, id: model::SteamId, ac
         open_chat(app, p.steam_id, actions);
     }
     resp.context_menu(|ui| {
-        if ui.button(format!("{}  {}", icons::CHAT, t!("Send a message"))).clicked() {
-            open_chat(app, p.steam_id, actions);
-            ui.close();
-        }
-        if crate::friend_game::menu_items(ui, &app.state, p, actions) {
-            ui.close();
+        let mut chosen = Vec::new();
+        crate::friend_game::avatar_menu(ui, t, &app.state, p, &mut chosen);
+        for action in chosen {
+            match action {
+                Action::OpenChat(id) => open_chat(app, id, actions),
+                other => actions.push(other),
+            }
         }
         for (option, label) in &options {
             if ui.button(format!("{}  {}", icons::USER_PLUS, label)).clicked() {
                 invite = Some(option.clone());
                 ui.close();
             }
-        }
-        if ui.button(format!("{}  {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
-            actions.push(Action::Navigate { page: "profile".into(), arg: Some(p.steam_id.to_string()) });
-            ui.close();
         }
     });
     if let Some(invite) = invite {
@@ -1992,7 +1989,8 @@ fn chat_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut
             let p = app.state.persona(id);
             ov_window(app, ctx, t, Win::Chat, &p.name, pos, vec2(440.0, 520.0), |app, ui| {
                 ui.horizontal(|ui| {
-                    w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 30.0, Some(crate::shell::status_color(t, &p)));
+                    let avatar = w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 30.0, Some(crate::shell::status_color(t, &p)));
+                    avatar.context_menu(|ui| crate::shell::friend_menu(app, ui, t, &p, actions));
                     ui.label(w::text(crate::shell::status_text(&app.state, &p), 12.5, t.text_dim));
                 });
                 ui.add_space(6.0);

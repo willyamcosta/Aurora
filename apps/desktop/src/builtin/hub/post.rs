@@ -9,6 +9,7 @@
 use client::State;
 use client::feed::{Post, PostKind};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
+use extensions::Action;
 use i18n::t;
 use model::{AppId, SteamId, art};
 use ui::{Theme, icons, widgets as w};
@@ -152,7 +153,7 @@ fn hover_frame<R>(ui: &mut Ui, t: &Theme, id: egui::Id, add: impl FnOnce(&mut Ui
 /// One post, `width` wide.
 /// `show_game`: the game's name and links on top.
 /// `id`: the card's own (see [`post_ids`]); it must differ between cards.
-pub fn card(ui: &mut Ui, t: &Theme, state: &State, p: &Post, width: f32, show_game: bool, id: egui::Id) -> Option<Click> {
+pub fn card(ui: &mut Ui, t: &Theme, state: &State, p: &Post, width: f32, show_game: bool, id: egui::Id, actions: &mut Vec<Action>) -> Option<Click> {
     let mut click = None;
     let inner = (width - 32.0).max(60.0);
     let (_, frame) = ui.push_id(id, |ui| {
@@ -193,7 +194,7 @@ pub fn card(ui: &mut Ui, t: &Theme, state: &State, p: &Post, width: f32, show_ga
                     }
                 });
             }
-            if let Some(c) = author_row(ui, t, state, p) {
+            if let Some(c) = author_row(ui, t, state, p, actions) {
                 click = Some(c);
             }
             if let Some(c) = body(ui, t, p, inner) {
@@ -212,7 +213,7 @@ pub fn card(ui: &mut Ui, t: &Theme, state: &State, p: &Post, width: f32, show_ga
 }
 
 /// Avatar, name, what they did; the date on the right.
-fn author_row(ui: &mut Ui, t: &Theme, state: &State, p: &Post) -> Option<Click> {
+fn author_row(ui: &mut Ui, t: &Theme, state: &State, p: &Post, actions: &mut Vec<Action>) -> Option<Click> {
     let mut click = None;
     let persona = (p.author != 0).then(|| state.personas.get(&p.author)).flatten();
     let name = persona.map(|x| x.name.as_str()).filter(|n| !n.is_empty()).unwrap_or(&p.author_name);
@@ -234,6 +235,8 @@ fn author_row(ui: &mut Ui, t: &Theme, state: &State, p: &Post) -> Option<Click> 
         ui.allocate_ui_with_layout(vec2(room, 22.0), Layout::left_to_right(Align::Center), |ui| {
             if let Some(a) = &avatar {
                 let r = w::avatar(ui, t, a, 20.0, None);
+                let persona = state.persona(p.author);
+                crate::friend_game::context_menu(&r, t, state, &persona, actions);
                 if p.author != 0 && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     click = Some(Click::Profile(p.author));
                 }
@@ -243,6 +246,8 @@ fn author_row(ui: &mut Ui, t: &Theme, state: &State, p: &Post) -> Option<Click> 
             let label = if sentence { p.action.trim_end_matches([':', ' ']) } else { name };
             if !label.is_empty() {
                 let r = ui.add(egui::Label::new(w::text_medium(label, 13.5, t.text)).truncate().sense(Sense::click()));
+                let persona = state.persona(p.author);
+                crate::friend_game::context_menu(&r, t, state, &persona, actions);
                 if p.author != 0 && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     click = Some(Click::Profile(p.author));
                 }
@@ -507,7 +512,7 @@ pub fn post_ids(salt: &str, posts: &[&Post]) -> Vec<egui::Id> {
 /// column, like a social feed. Heights come from the last frame; a card
 /// off the screen only takes its space (its pictures aren't fetched until
 /// it's near).
-pub fn masonry(ui: &mut Ui, t: &Theme, state: &State, posts: &[&Post], salt: &str, show_game: bool) -> Option<Click> {
+pub fn masonry(ui: &mut Ui, t: &Theme, state: &State, posts: &[&Post], salt: &str, show_game: bool, actions: &mut Vec<Action>) -> Option<Click> {
     let gap = 16.0;
     let total = ui.available_width();
     let cols = if total >= 900.0 { 2 } else { 1 };
@@ -541,7 +546,7 @@ pub fn masonry(ui: &mut Ui, t: &Theme, state: &State, posts: &[&Post], salt: &st
                             continue;
                         }
                     }
-                    if let Some(c) = card(ui, t, state, p, col_w, show_game, ids[i]) {
+                    if let Some(c) = card(ui, t, state, p, col_w, show_game, ids[i], actions) {
                         click = Some(c);
                     }
                     heights.insert(ids[i], ui.cursor().top() - top - gap);

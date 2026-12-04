@@ -1,8 +1,8 @@
 //! A friend's game in their menu, like Steam's: join them in it, or start it
 //! yourself.
 
-use extensions::Action;
-use egui::Ui;
+use extensions::{Action, Ctx};
+use egui::{Response, Ui};
 use i18n::t;
 use model::{AppId, Persona, SteamId};
 use ui::{Theme, icons, widgets as w};
@@ -59,6 +59,9 @@ pub fn menu_items(ui: &mut Ui, state: &client::State, persona: &Persona, actions
 /// "Friends playing now"): message, their game, profile.
 pub fn avatar_menu(ui: &mut Ui, theme: &Theme, state: &client::State, persona: &Persona, actions: &mut Vec<Action>) {
     ui.label(w::text_semibold(persona.display_name(), 14.0, theme.text));
+    if persona.nickname.is_some() && !persona.name.is_empty() {
+        ui.label(w::text(&persona.name, 12.0, theme.text_dim));
+    }
     ui.separator();
     if ui.button(format!("{}  {}", icons::CHAT, t!("Send a message"))).clicked() {
         actions.push(Action::OpenChat(persona.steam_id));
@@ -70,6 +73,21 @@ pub fn avatar_menu(ui: &mut Ui, theme: &Theme, state: &client::State, persona: &
     if ui.button(format!("{}  {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
         actions.push(Action::Navigate { page: "profile".into(), arg: Some(persona.steam_id.to_string()) });
         ui.close();
+    }
+}
+
+pub fn context_menu(response: &Response, theme: &Theme, state: &client::State, persona: &Persona, actions: &mut Vec<Action>) {
+    if persona.steam_id == state.steam_id || state.friends.get(&persona.steam_id) != Some(&model::Relationship::Friend) {
+        return;
+    }
+    response.container_context_menu(|ui| avatar_menu(ui, theme, state, persona, actions));
+}
+
+pub fn page_context_menu(response: &Response, theme: &Theme, ctx: &mut Ctx<'_>, persona: &Persona) {
+    let mut actions = Vec::new();
+    context_menu(response, theme, ctx.state, persona, &mut actions);
+    for action in actions {
+        ctx.act(action);
     }
 }
 

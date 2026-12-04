@@ -76,7 +76,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                 }
                 Some(Ok(map)) => {
                     let done = map.values().filter(|a| a.unlocked).count();
-                    summary(ui, t, &art::avatar(p.avatar_hash.as_deref()), &p.name, done, mine.len());
+                    let avatar = summary(ui, t, &art::avatar(p.avatar_hash.as_deref()), &p.name, done, mine.len());
+                    crate::friend_game::context_menu(&avatar, t, io.state, &p, &mut io.actions);
                 }
             }
         }
@@ -94,7 +95,9 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                 pick = Some(None);
             }
             for p in io.state.friend_list() {
-                if ui.selectable_label(friend == Some(p.steam_id), &p.name).clicked() {
+                let choice = ui.selectable_label(friend == Some(p.steam_id), &p.name);
+                crate::friend_game::context_menu(&choice, t, io.state, &p, &mut io.actions);
+                if choice.clicked() {
                     pick = Some(Some(p.steam_id));
                 }
             }
@@ -152,9 +155,9 @@ fn key(a: &Achievement) -> String {
     format!("{}|{}", a.icon, a.name)
 }
 
-fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: usize) {
+fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: usize) -> egui::Response {
     ui.horizontal(|ui| {
-        w::avatar(ui, t, avatar, 34.0, None);
+        let avatar = w::avatar(ui, t, avatar, 34.0, None);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             let pct = if all == 0 { 0 } else { done * 100 / all };
@@ -166,7 +169,8 @@ fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: us
             });
             w::progress(ui, t, if all == 0 { 0.0 } else { done as f32 / all as f32 }, ui.available_width());
         });
-    });
+        avatar
+    }).inner
 }
 
 fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, friend: Option<&str>) {

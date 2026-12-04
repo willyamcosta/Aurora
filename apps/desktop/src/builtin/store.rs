@@ -1868,7 +1868,8 @@ impl Store {
                 row(ui, icons::USERS, t.in_game, t!("Friends playing right now: {n}", n = playing.len()));
                 ui.horizontal_wrapped(|ui| {
                     for p in playing.iter().take(8) {
-                        w::avatar(ui, t, &model::art::avatar(p.avatar_hash.as_deref()), 30.0, Some(t.in_game)).on_hover_text(&p.name);
+                        let response = w::avatar(ui, t, &model::art::avatar(p.avatar_hash.as_deref()), 30.0, Some(t.in_game)).on_hover_text(&p.name);
+                        crate::friend_game::page_context_menu(&response, t, ctx, p);
                     }
                 });
             }

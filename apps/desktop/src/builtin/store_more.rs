@@ -917,6 +917,7 @@ impl Store {
                         ui.add(egui::Label::new(w::text_medium(name, 14.0, if unnamed { t.text_dim } else { t.text })).truncate());
                         ui.add(egui::Label::new(w::text(crate::shell::status_text(ctx.state, p), 12.0, crate::shell::status_color(t, p))).truncate());
                     });
+                    crate::friend_game::page_context_menu(&r, t, ctx, p);
                     if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         g.to = Some(p.steam_id);
                     }

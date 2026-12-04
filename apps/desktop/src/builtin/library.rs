@@ -2952,7 +2952,7 @@ impl Library {
                     if r.clicked() {
                         actions.push(extensions::Action::OpenChat(p.steam_id));
                     }
-                    r.context_menu(|ui| crate::friend_game::avatar_menu(ui, &t, ctx.state, &p, &mut actions));
+                    crate::friend_game::context_menu(&r, &t, ctx.state, &p, &mut actions);
                 }
             });
             for a in actions {
@@ -4432,6 +4432,7 @@ impl Library {
                         .response
                         .interact(Sense::click());
                     ui.ctx().data_mut(|d| d.insert_temp(hover_id, member.hovered()));
+                    crate::friend_game::page_context_menu(&member, t, ctx, &p);
                     if member.on_hover_text(t!("View profile")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         ctx.navigate("profile", Some(copy.to_string()));
                     }
@@ -4545,6 +4546,7 @@ impl Library {
                         })
                         .response
                         .interact(Sense::click());
+                    crate::friend_game::page_context_menu(&resp, t, ctx, &p);
                     if !pending && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         pick = Some(owner);
                     }

@@ -528,6 +528,7 @@ impl Inventory {
             if !w::paint_cover(ui, r, &art::avatar_full(persona.avatar_hash.as_deref()), CornerRadius::same(6)) {
                 w::skeleton(ui, &t, r, CornerRadius::same(6));
             }
+            crate::friend_game::page_context_menu(&resp, &t, ctx, &persona);
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 ctx.navigate("profile", Some(owner.to_string()));
             }

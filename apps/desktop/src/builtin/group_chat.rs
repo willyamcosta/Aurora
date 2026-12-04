@@ -474,9 +474,10 @@ fn message_feed(
                         } else {
                             t.text
                         };
-                        chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
+                        let avatar = chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
                             group_message_body(ui, t, state, client, g, chat_id, perms, m, ui_state, actions);
                         });
+                        crate::friend_game::context_menu(&avatar, t, state, &p, actions);
                     } else {
                         chat_message_continuation(ui, |ui| {
                             group_message_body(ui, t, state, client, g, chat_id, perms, m, ui_state, actions);
@@ -850,13 +851,17 @@ fn member_row(
         actions.push(Action::OpenChat(sid));
     }
     resp.context_menu(|ui| {
-        if !is_me && ui.button(format!("{}  {}", icons::CHAT, t!("Send a message"))).clicked() {
-            actions.push(Action::OpenChat(sid));
-            ui.close();
-        }
-        if ui.button(format!("{}  {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
-            actions.push(Action::Navigate { page: "profile".into(), arg: Some(sid.to_string()) });
-            ui.close();
+        if state.friends.get(&sid) == Some(&model::Relationship::Friend) {
+            crate::friend_game::avatar_menu(ui, t, state, p, actions);
+        } else {
+            if !is_me && ui.button(format!("{}  {}", icons::CHAT, t!("Send a message"))).clicked() {
+                actions.push(Action::OpenChat(sid));
+                ui.close();
+            }
+            if ui.button(format!("{}  {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
+                actions.push(Action::Navigate { page: "profile".into(), arg: Some(sid.to_string()) });
+                ui.close();
+            }
         }
         if can_mod && perms.can_kick {
             ui.separator();
@@ -918,7 +923,7 @@ pub fn parse_invite_code(raw: &str) -> Option<String> {
 }
 
 /// Group chat modals (Create, Join by link, Invite friends, Settings/Links/Bans, Channels, Confirmations).
-pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sender, ui_state: &mut GroupUiState) {
+pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sender, ui_state: &mut GroupUiState, actions: &mut Vec<Action>) {
     let Some(mut modal) = ui_state.modal.clone() else { return };
     let mut close = false;
     let width = (ctx.content_rect().width() - 64.0).clamp(260.0, 460.0);
@@ -941,7 +946,9 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                             continue;
                         }
                         let mut checked = selected.contains(&f.steam_id);
-                        if w::check(ui, t, &mut checked, f.display_name()).changed() {
+                        let choice = w::check(ui, t, &mut checked, f.display_name());
+                        crate::friend_game::context_menu(&choice, t, state, &f, actions);
+                        if choice.changed() {
                             if checked {
                                 selected.insert(f.steam_id);
                             } else {
@@ -1004,8 +1011,10 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                             continue;
                         }
                         ui.horizontal(|ui| {
-                            w::avatar(ui, t, &art::avatar(f.avatar_hash.as_deref()), 26.0, None);
-                            ui.label(w::text_medium(f.display_name(), 13.5, t.text));
+                            let avatar = w::avatar(ui, t, &art::avatar(f.avatar_hash.as_deref()), 26.0, None);
+                            crate::friend_game::context_menu(&avatar, t, state, &f, actions);
+                            let name = ui.label(w::text_medium(f.display_name(), 13.5, t.text));
+                            crate::friend_game::context_menu(&name, t, state, &f, actions);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if w::button(ui, t, None, t!("Invite"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                     client.send(Command::InviteToChatGroup { group_id: *group_id, chat_id: *chat_id, friend: f.steam_id });

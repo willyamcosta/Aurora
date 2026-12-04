@@ -353,7 +353,8 @@ pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: 
     let over_popup = pointer.zip(popup_rect).is_some_and(|(p, r)| r.expand(6.0).contains(p));
     let bridge = Rect::from_min_max(button.rect.left_top(), egui::pos2(button.rect.right(), button.rect.bottom() + 8.0));
     let over_button = button.hovered() || pointer.is_some_and(|p| bridge.contains(p));
-    if over_button || over_popup {
+    let menu_open = ui.data(|d| d.get_temp::<bool>(id.with("friend-menu-open"))).unwrap_or(false);
+    if over_button || over_popup || menu_open {
         since.get_or_insert(now);
         ui.data_mut(|d| d.insert_temp(id.with("left"), now));
     } else if pointer.is_none() {
@@ -382,7 +383,8 @@ pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: 
         return;
     }
     let pos = egui::pos2(button.rect.right() - 300.0, button.rect.bottom() + 6.0);
-    let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+    ui.data_mut(|d| d.insert_temp(id.with("friend-menu-open"), false));
+    let area = egui::Area::new(id.with("area")).order(egui::Order::Middle).fixed_pos(pos).show(ui.ctx(), |ui| {
         egui::Frame::new()
             .fill(t.chrome)
             .stroke(Stroke::new(1.0, t.border))
@@ -427,33 +429,13 @@ pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: 
                         ui.label(w::text(t!("No friends online"), 13.0, t.text_faint));
                     }
                     for p in &online {
-                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
-                        if !ui.is_rect_visible(r) {
-                            continue;
-                        }
-                        if resp.hovered() {
-                            ui.painter().rect_filled(r, t.corner_small(), t.surface_hover);
-                        }
-                        let av = Rect::from_min_size(r.min + vec2(4.0, 5.0), vec2(32.0, 32.0));
-                        if !w::paint_cover(ui, av, &art::avatar(p.avatar_hash.as_deref()), egui::CornerRadius::same(4)) {
-                            w::skeleton(ui, t, av, egui::CornerRadius::same(4));
-                        }
-                        let color = status_color(t, p);
-                        ui.painter().circle_filled(av.right_bottom() - vec2(1.0, 1.0), 4.5, color);
                         let unread = app.state.unread.get(&p.steam_id).copied().unwrap_or(0);
-                        let text_right = if unread > 0 { r.right() - 26.0 } else { r.right() - 6.0 };
-                        let text_rect = Rect::from_min_max(egui::pos2(av.right() + 10.0, r.top() + 3.0), egui::pos2(text_right, r.bottom() - 3.0));
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
-                        child.spacing_mut().item_spacing.y = 0.0;
-                        child.add(egui::Label::new(w::text_semibold(p.display_name(), 13.0, if p.in_game() { t.in_game } else { t.text })).truncate());
                         let status = status_text(&app.state, p);
-                        child.add(egui::Label::new(w::text(&status, 11.5, color)).truncate());
-                        if unread > 0 {
-                            let c = egui::pos2(r.right() - 12.0, r.center().y);
-                            ui.painter().circle_filled(c, 8.0, t.accent);
-                            ui.painter().text(c, Align2::CENTER_CENTER, unread.to_string(), w::font_bold(10.0), egui::Color32::WHITE);
+                        let (_, clicked, row_menu_open) = popup_friend_row(ui, t, p, unread, &status, |ui| friend_menu(app, ui, t, p, actions));
+                        if row_menu_open {
+                            ui.data_mut(|d| d.insert_temp(id.with("friend-menu-open"), true));
                         }
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Send a message")).clicked() {
+                        if clicked && !menu_open {
                             // Chat in the undocked window, like Steam.
                             app.friends_window.open = true;
                             app.friends_window.chat = Some(crate::builtin::group_chat::ChatTarget::Friend(p.steam_id));
@@ -490,7 +472,7 @@ pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: 
                                 ui.painter().circle_filled(c, 8.0, t.accent);
                                 ui.painter().text(c, Align2::CENTER_CENTER, unread.min(99).to_string(), w::font_bold(10.0), egui::Color32::WHITE);
                             }
-                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Open group chat")).clicked() {
+                            if !menu_open && resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Open group chat")).clicked() {
                                 app.friends_window.open = true;
                                 app.friends_window.chat = Some(crate::builtin::group_chat::ChatTarget::Group(gid));
                                 app.friends_window.group_ui.chat_id = default_ch;
@@ -503,13 +485,87 @@ pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: 
                     }
                 });
                 ui.separator();
-                if ui.add(egui::Button::new(w::text_medium(format!("{}   {}", icons::USERS, t!("All friends")), 13.0, t.accent)).frame(false)).clicked() {
+                let all_friends = ui.add(egui::Button::new(w::text_medium(format!("{}   {}", icons::USERS, t!("All friends")), 13.0, t.accent)).frame(false));
+                if all_friends.clicked() && !menu_open {
                     actions.push(Action::Navigate { page: "community".into(), arg: None });
                 }
             });
     });
     ui.data_mut(|d| d.insert_temp(id.with("rect"), area.response.rect));
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+}
+
+fn popup_friend_row(ui: &mut Ui, t: &Theme, p: &Persona, unread: usize, status: &str, menu: impl FnOnce(&mut Ui)) -> (Rect, bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+    if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
+        return (rect, false, false);
+    }
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, t.corner_small(), t.surface_hover);
+    }
+    let avatar = Rect::from_min_size(rect.min + vec2(4.0, 5.0), vec2(32.0, 32.0));
+    if !w::paint_cover(ui, avatar, &art::avatar(p.avatar_hash.as_deref()), egui::CornerRadius::same(4)) {
+        w::skeleton(ui, t, avatar, egui::CornerRadius::same(4));
+    }
+    let color = status_color(t, p);
+    ui.painter().circle_filled(avatar.right_bottom() - vec2(1.0, 1.0), 4.5, color);
+    let text_right = if unread > 0 { rect.right() - 26.0 } else { rect.right() - 6.0 };
+    let text_rect = Rect::from_min_max(egui::pos2(avatar.right() + 10.0, rect.top() + 3.0), egui::pos2(text_right, rect.bottom() - 3.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
+    child.spacing_mut().item_spacing.y = 0.0;
+    child.add(egui::Label::new(w::text_semibold(p.display_name(), 13.0, if p.in_game() { t.in_game } else { t.text })).truncate());
+    child.add(egui::Label::new(w::text(status, 11.5, color)).truncate());
+    if unread > 0 {
+        let center = egui::pos2(rect.right() - 12.0, rect.center().y);
+        ui.painter().circle_filled(center, 8.0, t.accent);
+        ui.painter().text(center, Align2::CENTER_CENTER, unread.to_string(), w::font_bold(10.0), egui::Color32::WHITE);
+    }
+    resp.context_menu(menu);
+    let menu_open = resp.context_menu_opened();
+    let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Send a message")).clicked();
+    (rect, clicked, menu_open)
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    #[test]
+    fn secondary_click_on_top_bar_friend_opens_menu() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let state = client::State::default();
+        let friend = Persona { steam_id: 7, name: "Friend".into(), ..Default::default() };
+        let mut pos = egui::pos2(100.0, 30.0);
+        let mut menu_open = false;
+        for frame in 0..4 {
+            let events = match frame {
+                1 => vec![egui::Event::PointerMoved(pos)],
+                2 | 3 => vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: frame == 2,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                _ => Vec::new(),
+            };
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0))),
+                events,
+                ..Default::default()
+            }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let (rect, _, open) = popup_friend_row(ui, &theme, &friend, 0, "Online", |ui| {
+                        crate::friend_game::avatar_menu(ui, &theme, &state, &friend, &mut Vec::new());
+                    });
+                    pos = rect.center();
+                    menu_open = open;
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert!(menu_open, "right-clicking the top-bar friend must open its menu");
+    }
 }
 
 /// Icon and plain-language text for a notification. Covers every type
@@ -751,6 +807,10 @@ pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme,
                     p.text(egui::pos2(rect.left() + 60.0, rect.top() + 14.0 + text_h), Align2::LEFT_TOP, ui::ago(n.time), w::font(11.5), t.text_faint);
                     if !n.read {
                         p.circle_filled(egui::pos2(rect.right() - 12.0, rect.center().y), 4.0, t.accent);
+                    }
+                    if let Some(from) = n.from {
+                        let persona = app.state.persona(from);
+                        crate::friend_game::context_menu(&resp, t, &app.state, &persona, actions);
                     }
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&text).clicked() {
                         if !n.read {
@@ -1326,129 +1386,115 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         ui.painter().text(c, Align2::CENTER_CENTER, unread.min(99).to_string(), w::font_bold(10.0), t.on_accent);
     }
 
-    let persona = p;
-    let vp = ui.ctx().viewport_id();
-    resp.context_menu(|ui| {
-        ui.label(w::text_semibold(&name, 14.0, t.text));
-        if persona.nickname.is_some() && !persona.name.is_empty() {
-            ui.label(w::text(&persona.name, 12.0, t.text_dim));
-        }
-        ui.separator();
-        if ui.button(format!("{}  {}", icons::CHAT, t!("Send a message"))).clicked() {
-            actions.push(Action::OpenChat(persona.steam_id));
-            ui.close();
-        }
-        // In a game: join them, see their server, watch their broadcast, like Steam.
-        if let Some(game) = persona.game_app_id.filter(|_| persona.in_game()) {
-            ui.separator();
-            if crate::friend_game::menu_items(ui, &app.state, persona, actions) {
-                ui.close();
-            }
-            if let Some(addr) = persona.server.clone() {
-                if ui.button(format!("{}  {}", icons::INFO, t!("View server info"))).clicked() {
-                    app.client.send(Command::QueryServer { addr: addr.clone() });
-                    app.friend_dialog = Some((vp, FriendDialog::Server { name: persona.display_name(), game, addr }));
-                    ui.close();
-                }
-            }
-            if persona.broadcasting && ui.button(format!("{}  {}", icons::EYE, t!("Watch game"))).on_hover_text(t!("Opens their Steam broadcast")).clicked() {
-                crate::links::open_http(&format!("https://steamcommunity.com/broadcast/watch/{}", persona.steam_id));
-                ui.close();
-            }
-            if ui.button(format!("{}  {}", icons::CONTROLLER, t!("View game info"))).clicked() {
-                actions.push(game_page(&app.state, game));
-                ui.close();
-            }
-        }
-        // While you're in a game: invite them to it, its lobby or its match.
-        for (invite, label) in invite_options(&app.state) {
-            if ui.button(format!("{}  {}", icons::USER_PLUS, label)).clicked() {
-                send_invite(app, persona, invite, actions);
-                ui.close();
-            }
-        }
-        ui.separator();
-        if ui.button(format!("{}  {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
-            actions.push(Action::Navigate { page: "profile".into(), arg: Some(persona.steam_id.to_string()) });
-            ui.close();
-        }
-        if ui.button(format!("{}  {}", icons::BACKPACK, t!("Inventory"))).clicked() {
-            actions.push(Action::Navigate { page: "inventory".into(), arg: Some(persona.steam_id.to_string()) });
-            ui.close();
-        }
-        let invitable_groups: Vec<_> = app
-            .state
-            .group_list()
-            .into_iter()
-            .filter(|g| g.effective_permissions(model::steam_id_to_account(app.state.steam_id)).can_invite)
-            .map(|g| (g.id, app.state.group_display_name(g), g.default_text_channel_id()))
-            .collect();
-        ui.menu_button(format!("{}  {}", icons::USER_PLUS, t!("Invite to group chat")), |ui| {
-            for (gid, gname, cid) in &invitable_groups {
-                if ui.button(gname).clicked() {
-                    app.client.send(Command::InviteToChatGroup {
-                        group_id: *gid,
-                        chat_id: *cid,
-                        friend: persona.steam_id,
-                    });
-                    actions.push(Action::Toast(t!("Invited {name} to {group}", name = persona.display_name(), group = gname.clone())));
-                    ui.close();
-                }
-            }
-            if !invitable_groups.is_empty() {
-                ui.separator();
-            }
-            if ui.button(format!("{}  {}", icons::PLUS, t!("New group chat with {name}", name = persona.display_name()))).clicked() {
-                app.client.send(Command::CreateChatGroup {
-                    name: None,
-                    invitees: vec![persona.steam_id],
-                });
-                ui.close();
-            }
-        });
-        ui.menu_button(format!("{}  {}", icons::GEAR, t!("Manage")), |ui| {
-            if ui.button(t!("Add nickname…")).clicked() {
-                app.friend_dialog = Some((vp, FriendDialog::Nickname { id: persona.steam_id, text: persona.nickname.clone().unwrap_or_default() }));
-                ui.close();
-            }
-            if persona.nickname.is_some() && ui.button(t!("Remove nickname")).clicked() {
-                app.client.send(Command::SetNickname { steam_id: persona.steam_id, nickname: None });
-                ui.close();
-            }
-            let is_fav = app.prefs.favorite_friends.contains(&persona.steam_id);
-            if ui.button(if is_fav { t!("Remove from Favorites") } else { t!("Add to Favorites") }).clicked() {
-                if is_fav {
-                    app.prefs.favorite_friends.retain(|f| *f != persona.steam_id);
-                } else {
-                    app.prefs.favorite_friends.push(persona.steam_id);
-                }
-                ui.close();
-            }
-            if ui.button(t!("Copy SteamID")).clicked() {
-                ui.ctx().copy_text(persona.steam_id.to_string());
-                ui.close();
-            }
-            ui.separator();
-            if ui.button(w::text(t!("Remove friend…"), 13.5, t.danger)).clicked() {
-                app.friend_dialog = Some((vp, FriendDialog::Remove { id: persona.steam_id, name: persona.display_name() }));
-                ui.close();
-            }
-            if ui.button(w::text(t!("Block all communication…"), 13.5, t.danger)).clicked() {
-                app.friend_dialog = Some((vp, FriendDialog::Block { id: persona.steam_id, name: persona.display_name() }));
-                ui.close();
-            }
-        });
-        let env = Env {
-            state: &app.state,
-            local: &app.local,
-            theme: &app.prefs.theme,
-            zoom: app.prefs.zoom,
-            client: &app.client,
-            actions: &mut *actions,
-        };
-        app.registry.friend_menu(&persona, ui, env);
-    });
+    resp.context_menu(|ui| friend_menu(app, ui, t, p, actions));
+
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+pub fn friend_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, persona: &Persona, actions: &mut Vec<Action>) {
+    let vp = ui.ctx().viewport_id();
+    crate::friend_game::avatar_menu(ui, t, &app.state, persona, actions);
+    if let Some(game) = persona.game_app_id.filter(|_| persona.in_game()) {
+        ui.separator();
+        if let Some(addr) = persona.server.clone() {
+            if ui.button(format!("{}  {}", icons::INFO, t!("View server info"))).clicked() {
+                app.client.send(Command::QueryServer { addr: addr.clone() });
+                app.friend_dialog = Some((vp, FriendDialog::Server { name: persona.display_name(), game, addr }));
+                ui.close();
+            }
+        }
+        if persona.broadcasting && ui.button(format!("{}  {}", icons::EYE, t!("Watch game"))).on_hover_text(t!("Opens their Steam broadcast")).clicked() {
+            crate::links::open_http(&format!("https://steamcommunity.com/broadcast/watch/{}", persona.steam_id));
+            ui.close();
+        }
+        if ui.button(format!("{}  {}", icons::CONTROLLER, t!("View game info"))).clicked() {
+            actions.push(game_page(&app.state, game));
+            ui.close();
+        }
+    }
+    // While you're in a game: invite them to it, its lobby or its match.
+    for (invite, label) in invite_options(&app.state) {
+        if ui.button(format!("{}  {}", icons::USER_PLUS, label)).clicked() {
+            send_invite(app, persona, invite, actions);
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.button(format!("{}  {}", icons::BACKPACK, t!("Inventory"))).clicked() {
+        actions.push(Action::Navigate { page: "inventory".into(), arg: Some(persona.steam_id.to_string()) });
+        ui.close();
+    }
+    let invitable_groups: Vec<_> = app
+        .state
+        .group_list()
+        .into_iter()
+        .filter(|g| g.effective_permissions(model::steam_id_to_account(app.state.steam_id)).can_invite)
+        .map(|g| (g.id, app.state.group_display_name(g), g.default_text_channel_id()))
+        .collect();
+    ui.menu_button(format!("{}  {}", icons::USER_PLUS, t!("Invite to group chat")), |ui| {
+        for (gid, gname, cid) in &invitable_groups {
+            if ui.button(gname).clicked() {
+                app.client.send(Command::InviteToChatGroup {
+                    group_id: *gid,
+                    chat_id: *cid,
+                    friend: persona.steam_id,
+                });
+                actions.push(Action::Toast(t!("Invited {name} to {group}", name = persona.display_name(), group = gname.clone())));
+                ui.close();
+            }
+        }
+        if !invitable_groups.is_empty() {
+            ui.separator();
+        }
+        if ui.button(format!("{}  {}", icons::PLUS, t!("New group chat with {name}", name = persona.display_name()))).clicked() {
+            app.client.send(Command::CreateChatGroup {
+                name: None,
+                invitees: vec![persona.steam_id],
+            });
+            ui.close();
+        }
+    });
+    ui.menu_button(format!("{}  {}", icons::GEAR, t!("Manage")), |ui| {
+        if ui.button(t!("Add nickname…")).clicked() {
+            app.friend_dialog = Some((vp, FriendDialog::Nickname { id: persona.steam_id, text: persona.nickname.clone().unwrap_or_default() }));
+            ui.close();
+        }
+        if persona.nickname.is_some() && ui.button(t!("Remove nickname")).clicked() {
+            app.client.send(Command::SetNickname { steam_id: persona.steam_id, nickname: None });
+            ui.close();
+        }
+        let is_fav = app.prefs.favorite_friends.contains(&persona.steam_id);
+        if ui.button(if is_fav { t!("Remove from Favorites") } else { t!("Add to Favorites") }).clicked() {
+            if is_fav {
+                app.prefs.favorite_friends.retain(|f| *f != persona.steam_id);
+            } else {
+                app.prefs.favorite_friends.push(persona.steam_id);
+            }
+            ui.close();
+        }
+        if ui.button(t!("Copy SteamID")).clicked() {
+            ui.ctx().copy_text(persona.steam_id.to_string());
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(w::text(t!("Remove friend…"), 13.5, t.danger)).clicked() {
+            app.friend_dialog = Some((vp, FriendDialog::Remove { id: persona.steam_id, name: persona.display_name() }));
+            ui.close();
+        }
+        if ui.button(w::text(t!("Block all communication…"), 13.5, t.danger)).clicked() {
+            app.friend_dialog = Some((vp, FriendDialog::Block { id: persona.steam_id, name: persona.display_name() }));
+            ui.close();
+        }
+    });
+    let env = Env {
+        state: &app.state,
+        local: &app.local,
+        theme: &app.prefs.theme,
+        zoom: app.prefs.zoom,
+        client: &app.client,
+        actions: &mut *actions,
+    };
+    app.registry.friend_menu(&persona, ui, env);
 }
 
 pub fn toasts(app: &mut SteamApp, ctx: &egui::Context, keyboard_inset: f32) {
