@@ -25,6 +25,11 @@ use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
 
 mod achievement_notifications;
+mod panel_layout;
+mod invite;
+pub(crate) use invite::invite_for_request;
+#[cfg(all(test, target_os = "linux"))]
+mod window_tests;
 
 /// The overlay's windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,10 +46,12 @@ enum Win {
     /// Per-game Steam Input / controller layout switcher.
     Controller,
     Pages,
+    /// Friends to invite, when the game asks (its "Invite friends" button).
+    Invite,
 }
 
 impl Win {
-    const ALL: [Win; 9] = [
+    const ALL: [Win; 10] = [
         Win::Overview,
         Win::Achievements,
         Win::Friends,
@@ -54,6 +61,7 @@ impl Win {
         Win::Screenshots,
         Win::Controller,
         Win::Pages,
+        Win::Invite,
     ];
 }
 
@@ -75,6 +83,20 @@ struct ForegroundProbe {
     in_game: bool,
     game_window: Option<isize>,
     hypr_window: Option<(String, i64, String)>,
+    /// Aurora's own overlay window (its address) has focus: it sits on top of the game.
+    own_overlay: Option<String>,
+}
+
+impl ForegroundProbe {
+    /// Hyprland focuses a newly mapped window, so the pinned-only overlay took
+    /// focus as it appeared; counting that as "game left" closed it again and
+    /// the two flipped every check (a blinking overlay).
+    fn game_front(&self, was_front: bool, foreground: isize) -> bool {
+        if self.own_overlay.is_some() {
+            return was_front;
+        }
+        self.in_game && self.game_window.map_or(true, |window| window == foreground)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -114,7 +136,9 @@ pub struct Overlay {
     notes: String,
     search: String,
     show_offline: bool,
-    wins: [WinState; 9],
+    wins: [WinState; 10],
+    /// The open invite list (see `invite`).
+    invite: Option<invite::InviteList>,
     tab: Option<u64>,
     pages: Vec<PageTab>,
     next_tab: u64,
@@ -126,6 +150,13 @@ pub struct Overlay {
     focused: bool,
     /// The overlay window actually received focus after requesting it.
     had_focus: bool,
+    /// The open overlay lost focus to another monitor or workspace: it stays
+    /// up over the game, but Shift+Tab is left to whatever has focus.
+    away: bool,
+    /// Where focus is, asked off the UI thread while the overlay is unfocused.
+    focus_probe: FocusPlaceProbe,
+    /// Who has focus while the overlay is open, for a queued Shift+Tab.
+    press_gate: PressGate,
     /// The window that had focus when the overlay opened (the game), so it
     /// gets focus back when the overlay closes.
     game_window: isize,
@@ -143,7 +174,10 @@ pub struct Overlay {
     /// Shared Hyprland open/restore state between the UI thread and placement task.
     #[cfg(target_os = "linux")]
     hypr_state: Arc<std::sync::Mutex<HyprOverlayState>>,
-    /// Data asked for this session.
+    /// Bumped when the overlay opens or the game changes, to cancel a pending
+    /// hand-back of focus to the game.
+    refocus_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Data asked for since the overlay last opened.
     asked: bool,
     /// What the Community window shows (with its own back history).
     community: crate::builtin::hub::HubView,
@@ -194,13 +228,14 @@ impl Overlay {
         let main = ctx.clone();
         client::ingame::set_waker(move || crate::ingame::wake(&main, std::time::Duration::ZERO));
         let closed = WinState { open: false, pinned: false, opacity: 0.85 };
-        let mut wins = [closed; 9];
+        let mut wins = [closed; 10];
         // Like Steam: the game overview and friends open by default.
         wins[Win::Overview as usize].open = true;
         wins[Win::Friends as usize].open = true;
         Self {
             open: false,
             suspended: false,
+            invite: None,
             manager,
             hotkey,
             registered: false,
@@ -226,6 +261,9 @@ impl Overlay {
             pending_steam_links: Vec::new(),
             focused: false,
             had_focus: false,
+            away: false,
+            focus_probe: FocusPlaceProbe::default(),
+            press_gate: PressGate::default(),
             game_window: 0,
             passthrough: None,
             fallback_vp_active: false,
@@ -234,6 +272,7 @@ impl Overlay {
             hypr_placed: false,
             #[cfg(target_os = "linux")]
             hypr_state: Arc::new(std::sync::Mutex::new(HyprOverlayState::default())),
+            refocus_generation: Arc::default(),
             asked: false,
             community: Default::default(),
             achievements: Default::default(),
@@ -273,6 +312,7 @@ impl Overlay {
         self.flush_notes();
         let same_app = self.game.is_some_and(|(id, _)| id == app_id);
         self.game = Some((app_id, Instant::now()));
+        self.refocus_generation.fetch_add(1, Ordering::Relaxed);
         self.achievement_notifications.start(app_id);
         self.asked = false;
         self.enabled = enabled;
@@ -300,6 +340,22 @@ impl Overlay {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn refocus_game(&self, rt: &tokio::runtime::Runtime, overlay_addr: String) {
+        let Some(addr) = self.game_hypr_addr.clone() else { return };
+        let generation = self.refocus_generation.clone();
+        let expected = generation.load(Ordering::Relaxed);
+        rt.spawn_blocking(move || {
+            let active = crate::hyprland::active_window();
+            if !focus_restore_wanted(expected, generation.load(Ordering::Relaxed), active.as_ref(), &overlay_addr) {
+                return;
+            }
+            if let Err(err) = crate::hyprland::focus_game_keeping_overlay_top(&addr, None) {
+                tracing::warn!("Hyprland focus restore failed: {err}");
+            }
+        });
+    }
+
     /// Register Shift+Tab only while the game is the focused window (or the
     /// overlay is open, so Shift+Tab can close it).
     fn sync_hotkey(&mut self, game_dir: Option<&std::path::Path>, ctx: &egui::Context, rt: &tokio::runtime::Runtime) {
@@ -308,7 +364,12 @@ impl Overlay {
             if let Some(rx) = self.foreground_check.as_mut() {
                 match rx.try_recv() {
                     Ok(probe) => {
-                        self.game_front = probe.in_game && probe.game_window.map_or(true, |window| window == foreground_window());
+                        self.game_front = probe.game_front(self.game_front, foreground_window());
+                        #[cfg(target_os = "linux")]
+                        if let Some(overlay_addr) = probe.own_overlay.clone().filter(|_| !self.open && self.game_front) {
+                            // The click-through pinned panels took the keyboard as they appeared.
+                            self.refocus_game(rt, overlay_addr);
+                        }
                         if let Some((addr, ws_id, ws_name)) = probe.hypr_window {
                             self.game_hypr_addr = Some(addr);
                             self.game_hypr_ws = Some((ws_id, ws_name));
@@ -347,10 +408,39 @@ impl Overlay {
             self.suspended = false;
             self.focused = false;
             self.had_focus = false;
+            self.away = false;
+            self.focus_probe.cancel();
+            self.press_gate = PressGate { overlay_focused: false, game_focused: true };
             self.game_window = foreground_window();
             repaint_fallback(ctx);
         }
-        let want = fallback && self.enabled && ((self.open && !self.suspended) || self.game_front);
+        let want = fallback && self.enabled && wants_hotkey(&self.hotkey_focus());
+        self.grab_hotkey(want);
+    }
+
+    /// A queued Shift+Tab, dropped while focus is with another app (or not
+    /// known yet): closing would hand focus to the game, away from that app.
+    fn take_press(&self) -> bool {
+        self.press_gate.take(self.open, &self.pressed)
+    }
+
+    fn hotkey_focus(&self) -> HotkeyFocus {
+        HotkeyFocus { open: self.open, suspended: self.suspended, away: self.away, game_front: self.game_front }
+    }
+
+    /// Focus moved to another monitor while the overlay stays open.
+    fn go_away(&mut self) {
+        let mut focus = self.hotkey_focus();
+        focus.go_away(&self.pressed);
+        self.away = focus.away;
+        self.game_front = focus.game_front;
+        // Only a check started from here on may say the game is in front again.
+        self.foreground_check = None;
+        self.checked = None;
+        self.grab_hotkey(false);
+    }
+
+    fn grab_hotkey(&mut self, want: bool) {
         let Some(m) = &self.manager else { return };
         if want && !self.registered {
             self.registered = m.register(self.hotkey).map_err(|e| tracing::warn!("Shift+Tab: {e}")).is_ok();
@@ -368,6 +458,7 @@ impl Overlay {
         self.achievement_notifications = Default::default();
         self.achievement_window_visible = false;
         self.game = None;
+        self.refocus_generation.fetch_add(1, Ordering::Relaxed);
         self.pressed.store(false, Ordering::Relaxed);
         self.foreground_check = None;
         self.game_hypr_addr = None;
@@ -381,6 +472,9 @@ impl Overlay {
         self.ingame = None;
         self.open = false;
         self.suspended = false;
+        self.away = false;
+        self.focus_probe.cancel();
+        self.press_gate = PressGate::default();
         self.fps = None;
         self.screenshots.clear();
         self.screenshots_dirty = true;
@@ -424,9 +518,16 @@ impl Overlay {
             self.close();
         } else {
             self.open = true;
+            // Each opening refreshes what may have changed while playing
+            // (achievement progress moves without any unlock).
+            self.asked = false;
+            self.refocus_generation.fetch_add(1, Ordering::Relaxed);
             self.suspended = false;
             self.focused = false;
             self.had_focus = false;
+            self.away = false;
+            self.focus_probe.cancel();
+            self.press_gate = PressGate { overlay_focused: false, game_focused: self.game_front };
             self.hypr_placed = false;
             self.game_window = foreground_window();
             #[cfg(target_os = "linux")]
@@ -443,6 +544,9 @@ impl Overlay {
 
     fn close(&mut self) {
         self.open = false;
+        self.away = false;
+        self.focus_probe.cancel();
+        self.press_gate = PressGate::default();
         self.hypr_placed = false;
         let suspended = std::mem::take(&mut self.suspended);
         // Give the keyboard back to the game and keep any pinned windows above it.
@@ -467,22 +571,61 @@ impl Overlay {
         }
     }
 
-    fn lost_window_focus(&mut self, ctx: &egui::Context) -> bool {
+    #[cfg(target_os = "linux")]
+    fn focus_place(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Runtime) -> FocusPlace {
+        let Some(game_ws) = self.game_hypr_ws.as_ref().map(|(id, _)| *id) else { return FocusPlace::NoWorkspaceInfo };
+        if !crate::hyprland::is_available() {
+            return FocusPlace::NoWorkspaceInfo;
+        }
+        let game_addr = self.game_hypr_addr.clone();
+        let ctx = ctx.clone();
+        self.focus_probe.poll(|tx| {
+            rt.spawn_blocking(move || {
+                let place = hypr_focus_place(crate::hyprland::query_active_window(), Some(game_ws), game_addr.as_deref());
+                if tx.send(place).is_ok() {
+                    ctx.request_repaint_of(overlay_viewport());
+                }
+            });
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn focus_place(&mut self, _: &egui::Context, _: &tokio::runtime::Runtime) -> FocusPlace {
+        FocusPlace::NoWorkspaceInfo
+    }
+
+    fn lost_window_focus(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Runtime) -> bool {
         if !self.open || self.game.is_none() {
             return false;
         }
         match ctx.input(|i| i.viewport().focused) {
             Some(true) => {
                 self.had_focus = true;
+                self.away = false;
+                self.focus_probe.cancel();
+                self.press_gate = PressGate { overlay_focused: true, game_focused: false };
                 false
             }
             Some(false) => {
+                let (game_window, had_focus, away) = (self.game_window, self.had_focus, self.away);
                 let foreground = foreground_window();
-                if foreground != 0 && foreground == self.game_window {
-                    return false;
+                let mut place = FocusPlace::Pending;
+                let loss = focus_loss(foreground, game_window, had_focus, away, || {
+                    place = self.focus_place(ctx, rt);
+                    place
+                });
+                self.press_gate.overlay_focused = false;
+                if foreground != 0 && foreground == game_window {
+                    self.press_gate.game_focused = true;
+                } else if place != FocusPlace::Pending {
+                    self.press_gate.game_focused = place == FocusPlace::GameWindow;
                 }
-                if !self.had_focus && (foreground == 0 || self.game_window == 0) {
-                    return false;
+                match loss {
+                    FocusLoss::Ignore => return false,
+                    FocusLoss::StayOpen => {
+                        self.go_away();
+                        return false;
+                    }
+                    FocusLoss::Suspend => {}
                 }
                 // Alt+Tab already selected another window. Hide until the game returns.
                 self.suspended = true;
@@ -515,6 +658,12 @@ impl Overlay {
         let state = self.win_mut(win);
         state.open = false;
         state.pinned = false;
+    }
+
+    /// Open the invite list for what a game asked to invite friends to.
+    pub(crate) fn show_invites(&mut self, invite: crate::shell::Invite) {
+        self.invite = Some(invite::InviteList { invite, sent: Default::default(), search: String::new() });
+        self.show_panel(Win::Invite);
     }
 
     pub(crate) fn show_page(&mut self, page: String, arg: Option<String>) {
@@ -561,6 +710,280 @@ impl Overlay {
             let s = self.win(*w);
             s.open && s.pinned && (*w != Win::Chat || self.chat_with.is_some())
         })
+    }
+}
+
+/// Who is known to have focus while the window overlay is open, for a
+/// queued Shift+Tab from the global hotkey.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PressGate {
+    overlay_focused: bool,
+    game_focused: bool,
+}
+
+impl PressGate {
+    /// Take a queued press if it may toggle the overlay.
+    fn take(&self, open: bool, pressed: &AtomicBool) -> bool {
+        pressed.swap(false, Ordering::Relaxed) && (!open || self.overlay_focused || self.game_focused)
+    }
+}
+
+#[cfg(test)]
+mod press_gate_tests {
+    use super::PressGate;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn shift_tab_while_focus_is_unconfirmed_is_dropped() {
+        // Focus left for an app on another monitor; Hyprland hasn't answered
+        // yet. Closing would hand focus to the game, away from that app.
+        let gate = PressGate { overlay_focused: false, game_focused: false };
+        let pressed = AtomicBool::new(true);
+        assert!(!gate.take(true, &pressed));
+        assert!(!pressed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn shift_tab_from_the_overlay_or_the_game_toggles() {
+        for gate in [PressGate { overlay_focused: true, game_focused: false }, PressGate { overlay_focused: false, game_focused: true }] {
+            assert!(gate.take(true, &AtomicBool::new(true)));
+        }
+        // Opening: the hotkey is only grabbed while the game is in front.
+        assert!(PressGate::default().take(false, &AtomicBool::new(true)));
+        assert!(!PressGate::default().take(false, &AtomicBool::new(false)));
+    }
+}
+
+/// What decides whether the window overlay grabs Shift+Tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HotkeyFocus {
+    open: bool,
+    suspended: bool,
+    away: bool,
+    game_front: bool,
+}
+
+impl HotkeyFocus {
+    /// A `game_front` from before is stale (focus is on another monitor now),
+    /// and a Shift+Tab queued meanwhile was meant for whatever has focus.
+    fn go_away(&mut self, pressed: &AtomicBool) {
+        self.away = true;
+        self.game_front = false;
+        pressed.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Shift+Tab is grabbed while the game is in front, or while the overlay is
+/// open and has focus (so Shift+Tab can close it).
+fn wants_hotkey(f: &HotkeyFocus) -> bool {
+    (f.open && !f.suspended && !f.away) || f.game_front
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::{HotkeyFocus, wants_hotkey};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn going_away_releases_shift_tab_until_focus_is_confirmed_again() {
+        // The game was in front before the overlay opened; then focus moved
+        // to an app on another monitor, whose Shift+Tab must not be taken.
+        let mut f = HotkeyFocus { open: true, suspended: false, away: false, game_front: true };
+        let pressed = AtomicBool::new(true);
+        f.go_away(&pressed);
+        assert!(!wants_hotkey(&f));
+        assert!(!pressed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn open_focused_overlay_or_game_in_front_grabs_shift_tab() {
+        assert!(wants_hotkey(&HotkeyFocus { open: true, suspended: false, away: false, game_front: false }));
+        assert!(wants_hotkey(&HotkeyFocus { open: false, suspended: false, away: false, game_front: true }));
+    }
+}
+
+/// What the open window overlay does when its window loses keyboard focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusLoss {
+    Ignore,
+    /// Keep showing the overlay over the game.
+    StayOpen,
+    /// Hide it until the game is in front again.
+    Suspend,
+}
+
+/// Where keyboard focus is, seen from the game's Hyprland workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusPlace {
+    /// Not Hyprland, or the game's workspace isn't known.
+    NoWorkspaceInfo,
+    /// Hyprland didn't answer (or answered something unreadable).
+    QueryFailed,
+    /// Another monitor, or another workspace on the game's monitor.
+    OffGameWorkspace,
+    OnGameWorkspace,
+    /// The game itself (e.g. a native Wayland game, which has no X11 window id).
+    GameWindow,
+    /// Asked Hyprland, no answer yet.
+    Pending,
+}
+
+/// `away`: the overlay already stays open with focus elsewhere.
+fn focus_loss(foreground: isize, game_window: isize, had_focus: bool, away: bool, place: impl FnOnce() -> FocusPlace) -> FocusLoss {
+    if foreground != 0 && foreground == game_window {
+        return FocusLoss::Ignore;
+    }
+    if !had_focus && (foreground == 0 || game_window == 0) {
+        return FocusLoss::Ignore;
+    }
+    // The overlay lives on the game's workspace, so Hyprland already hides it
+    // with the game and nothing else is covered. With focus following the
+    // mouse, suspending here hid it whenever the pointer left the monitor.
+    // Asked on every unfocused frame, also while away: a shortcut can bring
+    // focus back to a window under the overlay without the overlay noticing.
+    match place() {
+        FocusPlace::OffGameWorkspace if away => FocusLoss::Ignore,
+        FocusPlace::OffGameWorkspace => FocusLoss::StayOpen,
+        FocusPlace::QueryFailed | FocusPlace::Pending | FocusPlace::GameWindow => FocusLoss::Ignore,
+        FocusPlace::NoWorkspaceInfo | FocusPlace::OnGameWorkspace => FocusLoss::Suspend,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hypr_focus_place(reply: Result<Option<crate::hyprland::ActiveWindow>, String>, game_ws: Option<i64>, game_addr: Option<&str>) -> FocusPlace {
+    let Some(game_ws) = game_ws else { return FocusPlace::NoWorkspaceInfo };
+    match reply {
+        Err(_) => FocusPlace::QueryFailed,
+        Ok(Some(aw)) if game_addr == Some(aw.address.as_str()) => FocusPlace::GameWindow,
+        Ok(Some(aw)) if aw.workspace_id == game_ws => FocusPlace::OnGameWorkspace,
+        Ok(_) => FocusPlace::OffGameWorkspace,
+    }
+}
+
+/// Asks where focus is off the UI thread (a stalled Hyprland socket would
+/// freeze the overlay), one question at a time.
+#[derive(Default)]
+struct FocusPlaceProbe {
+    pending: Option<tokio::sync::oneshot::Receiver<FocusPlace>>,
+}
+
+impl FocusPlaceProbe {
+    /// The answer to the question out, once it's back; otherwise `Pending`,
+    /// asking with `ask` if no question is out.
+    fn poll(&mut self, ask: impl FnOnce(tokio::sync::oneshot::Sender<FocusPlace>)) -> FocusPlace {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if let Some(rx) = self.pending.as_mut() {
+            let place = match rx.try_recv() {
+                Ok(place) => place,
+                Err(TryRecvError::Empty) => return FocusPlace::Pending,
+                Err(TryRecvError::Closed) => FocusPlace::QueryFailed,
+            };
+            self.pending = None;
+            return place;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending = Some(rx);
+        ask(tx);
+        FocusPlace::Pending
+    }
+
+    fn cancel(&mut self) {
+        self.pending = None;
+    }
+}
+
+#[cfg(test)]
+mod focus_probe_tests {
+    use super::{FocusPlace, FocusPlaceProbe};
+
+    #[test]
+    fn a_slow_answer_never_blocks_and_is_asked_only_once() {
+        let mut probe = FocusPlaceProbe::default();
+        let mut out = None;
+        assert_eq!(probe.poll(|tx| out = Some(tx)), FocusPlace::Pending);
+        assert_eq!(probe.poll(|_| panic!("asked twice")), FocusPlace::Pending);
+        out.take().unwrap().send(FocusPlace::OffGameWorkspace).unwrap();
+        assert_eq!(probe.poll(|_| panic!("asked again before reading")), FocusPlace::OffGameWorkspace);
+    }
+
+    #[test]
+    fn a_dropped_question_is_a_failed_query() {
+        let mut probe = FocusPlaceProbe::default();
+        assert_eq!(probe.poll(drop), FocusPlace::Pending);
+        assert_eq!(probe.poll(|_| panic!("asked twice")), FocusPlace::QueryFailed);
+    }
+}
+#[cfg(test)]
+mod focus_loss_tests {
+    use super::{FocusLoss, FocusPlace, focus_loss};
+
+    const GAME: isize = 7;
+
+    #[test]
+    fn focus_moving_to_another_monitor_keeps_the_overlay_open() {
+        // Focus follows the mouse: the pointer left for a window elsewhere.
+        assert_eq!(focus_loss(0, GAME, true, false, || FocusPlace::OffGameWorkspace), FocusLoss::StayOpen);
+    }
+
+    #[test]
+    fn another_window_on_the_games_workspace_suspends_it() {
+        assert_eq!(focus_loss(0, GAME, true, false, || FocusPlace::OnGameWorkspace), FocusLoss::Suspend);
+        assert_eq!(focus_loss(9, GAME, true, false, || FocusPlace::NoWorkspaceInfo), FocusLoss::Suspend);
+    }
+
+    #[test]
+    fn focus_coming_back_to_the_games_workspace_while_away_suspends_it() {
+        // Focus went to another monitor, then a shortcut focused a window
+        // under the overlay: it must not keep covering that window.
+        assert_eq!(focus_loss(0, GAME, true, true, || FocusPlace::OnGameWorkspace), FocusLoss::Suspend);
+        assert_eq!(focus_loss(0, GAME, true, true, || FocusPlace::OffGameWorkspace), FocusLoss::Ignore);
+    }
+
+    #[test]
+    fn a_failed_query_changes_nothing() {
+        assert_eq!(focus_loss(0, GAME, true, false, || FocusPlace::QueryFailed), FocusLoss::Ignore);
+        assert_eq!(focus_loss(0, GAME, true, true, || FocusPlace::QueryFailed), FocusLoss::Ignore);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_query_failure_is_not_a_workspace_change() {
+        let failed = super::hypr_focus_place(Err("socket closed".into()), Some(1), None);
+        assert_eq!(failed, FocusPlace::QueryFailed);
+        assert_eq!(super::hypr_focus_place(Ok(None), Some(1), None), FocusPlace::OffGameWorkspace);
+    }
+
+    #[test]
+    fn focus_back_on_a_wayland_game_or_not_known_yet_changes_nothing() {
+        // A native Wayland game has no X11 window id to compare with.
+        assert_eq!(focus_loss(0, 0, true, true, || FocusPlace::GameWindow), FocusLoss::Ignore);
+        assert_eq!(focus_loss(0, GAME, true, false, || FocusPlace::Pending), FocusLoss::Ignore);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_games_own_hyprland_window_is_the_game() {
+        let game = crate::hyprland::ActiveWindow {
+            address: "0xgame".into(),
+            pid: 1,
+            title: "Game".into(),
+            class: String::new(),
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            monitor: 0,
+            fullscreen: 0,
+            fullscreen_client: 0,
+            pinned: false,
+        };
+        let other = crate::hyprland::ActiveWindow { address: "0xother".into(), ..game.clone() };
+        assert_eq!(super::hypr_focus_place(Ok(Some(game)), Some(1), Some("0xgame")), FocusPlace::GameWindow);
+        assert_eq!(super::hypr_focus_place(Ok(Some(other)), Some(1), Some("0xgame")), FocusPlace::OnGameWorkspace);
+    }
+
+    #[test]
+    fn the_game_itself_or_no_focus_yet_is_ignored() {
+        assert_eq!(focus_loss(GAME, GAME, true, false, || FocusPlace::OnGameWorkspace), FocusLoss::Ignore);
+        assert_eq!(focus_loss(0, GAME, false, false, || FocusPlace::OnGameWorkspace), FocusLoss::Ignore);
     }
 }
 
@@ -627,25 +1050,40 @@ fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
     let our_pid = std::process::id();
     if crate::hyprland::is_available() {
         if let Some(aw) = crate::hyprland::active_window() {
-            if aw.pid != our_pid && process_in(aw.pid, dir) {
-                return ForegroundProbe {
-                    in_game: true,
-                    game_window: None,
-                    hypr_window: Some((aw.address, aw.workspace_id, aw.workspace_name)),
-                };
-            }
-            return ForegroundProbe {
-                in_game: false,
-                game_window: None,
-                hypr_window: None,
-            };
+            return hypr_probe(aw, our_pid, dir);
         }
     }
     ForegroundProbe {
         in_game: foreground_is_in(dir),
         game_window: None,
         hypr_window: None,
+        own_overlay: None,
     }
+}
+#[cfg(target_os = "linux")]
+fn hypr_probe(aw: crate::hyprland::ActiveWindow, our_pid: u32, dir: &std::path::Path) -> ForegroundProbe {
+    let own_overlay = (aw.pid == our_pid && aw.title == overlay_title()).then(|| aw.address.clone());
+    if aw.pid != our_pid && process_in(aw.pid, dir) {
+        return ForegroundProbe {
+            in_game: true,
+            game_window: None,
+            hypr_window: Some((aw.address, aw.workspace_id, aw.workspace_name)),
+            own_overlay: None,
+        };
+    }
+    ForegroundProbe {
+        in_game: false,
+        game_window: None,
+        hypr_window: None,
+        own_overlay,
+    }
+}
+/// Hand focus back to the game only if nothing changed since the check that
+/// asked for it: the same pinned overlay still has focus, the overlay wasn't
+/// opened and the game didn't change. Otherwise the user moved on.
+#[cfg(target_os = "linux")]
+fn focus_restore_wanted(expected: u64, current: u64, active: Option<&crate::hyprland::ActiveWindow>, overlay_addr: &str) -> bool {
+    expected == current && active.is_some_and(|aw| aw.address == overlay_addr)
 }
 #[cfg(not(target_os = "linux"))]
 fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
@@ -655,6 +1093,7 @@ fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
         in_game: game_window.is_some(),
         game_window,
         hypr_window: None,
+        own_overlay: None,
     }
 }
 
@@ -784,6 +1223,51 @@ mod linux_tests {
         assert_eq!(super::wine_to_unix("/usr/bin/foo"), "/usr/bin/foo");
     }
 
+    fn active(pid: u32, title: &str) -> crate::hyprland::ActiveWindow {
+        crate::hyprland::ActiveWindow {
+            address: format!("0x{pid:x}"),
+            pid,
+            title: title.into(),
+            class: String::new(),
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            monitor: 0,
+            fullscreen: 0,
+            fullscreen_client: 0,
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn own_overlay_window_focus_keeps_the_game_in_front() {
+        let me = std::process::id();
+        let dir = std::path::Path::new("/nonexistent-aurora-dir");
+        let probe = super::hypr_probe(active(me, &super::overlay_title()), me, dir);
+        assert!(probe.game_front(true, 0));
+        assert!(!probe.game_front(false, 0));
+    }
+
+    #[test]
+    fn focus_goes_back_to_the_game_only_while_the_pinned_overlay_still_has_it() {
+        let me = std::process::id();
+        let overlay = active(me, &super::overlay_title());
+        let other = active(me + 1, "Browser");
+        assert!(super::focus_restore_wanted(3, 3, Some(&overlay), &overlay.address));
+        // The user switched to another app before the restore ran.
+        assert!(!super::focus_restore_wanted(3, 3, Some(&other), &overlay.address));
+        assert!(!super::focus_restore_wanted(3, 3, None, &overlay.address));
+        // The overlay opened, or the game changed, meanwhile.
+        assert!(!super::focus_restore_wanted(3, 4, Some(&overlay), &overlay.address));
+    }
+
+    #[test]
+    fn other_windows_take_the_game_out_of_front() {
+        let me = std::process::id();
+        let dir = std::path::Path::new("/nonexistent-aurora-dir");
+        assert!(!super::hypr_probe(active(me, "Aurora"), me, dir).game_front(true, 0));
+        assert!(!super::hypr_probe(active(me + 1, "Browser"), me, dir).game_front(true, 0));
+    }
+
     #[test]
     fn finds_this_process_in_its_own_folder() {
         let exe = std::env::current_exe().unwrap();
@@ -886,16 +1370,14 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     }
 }
 
-/// What the overview and achievements need, once per game session.
+/// What the overview and achievements need, each time the overlay opens.
 fn load_once(app: &mut SteamApp) {
     if !app.overlay.open || app.overlay.asked {
         return;
     }
     app.overlay.asked = true;
     if let Some((id, _)) = app.overlay.game {
-        if !app.state.achievement_list.contains_key(&id) {
-            app.client.send(Command::LoadAchievements { app_id: id, language: i18n::language().steam_name().into() });
-        }
+        app.client.send(Command::LoadAchievements { app_id: id, language: i18n::language().steam_name().into() });
         let me = app.state.steam_id;
         if me != 0 && !app.state.player_games.contains_key(&me) {
             app.client.send(Command::LoadPlayerGames { steam_id: me, language: i18n::language().steam_name().into() });
@@ -952,6 +1434,11 @@ impl AppPtr {
 /// The window overlay's own viewport.
 fn overlay_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("aurora-overlay")
+}
+
+/// The window overlay's title, which Hyprland reports for it.
+fn overlay_title() -> String {
+    format!("{} Overlay", i18n::BRAND)
 }
 
 fn keep_ticking(app: &mut SteamApp, ctx: &egui::Context) {
@@ -1021,7 +1508,7 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         let dir = app.local.games.iter().find(|g| g.app_id == id).map(|g| g.install_dir.as_path());
         app.overlay.sync_hotkey(dir, ctx, &app._rt);
     }
-    if app.overlay.pressed.swap(false, Ordering::Relaxed) && app.overlay.registered {
+    if app.overlay.take_press() && app.overlay.registered {
         app.overlay.toggle();
         repaint_fallback(ctx);
     }
@@ -1041,7 +1528,7 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         if let Some((id, _)) = app.overlay.game {
             let dir = app.local.games.iter().find(|g| g.app_id == id).map(|g| g.install_dir.as_path());
             app.overlay.sync_hotkey(dir, ctx, &app._rt);
-            let toggled = if app.overlay.pressed.swap(false, Ordering::Relaxed) {
+            let toggled = if app.overlay.take_press() {
                 app.overlay.toggle();
                 true
             } else {
@@ -1123,7 +1610,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     // the fallback overlay fills the screen without needing manual maximize.
     let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
     let mut builder = egui::ViewportBuilder::default()
-        .with_title(format!("{} Overlay", i18n::BRAND))
+        .with_title(overlay_title())
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()
@@ -1148,13 +1635,13 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         let ptr = AppPtr(app);
         ctx.show_viewport_deferred(viewport, builder, move |ui, _class| {
             let app = unsafe { &mut *ptr.get() };
-            if app.overlay.suspended || app.overlay.lost_window_focus(ui.ctx()) {
+            if app.overlay.suspended || app.overlay.lost_window_focus(ui.ctx(), &app._rt) {
                 app.overlay.pressed.store(false, Ordering::Relaxed);
                 return;
             }
             let was_open = app.overlay.open;
             // Shift+Tab while the overlay is in front closes it right here.
-            if was_open && app.overlay.pressed.swap(false, Ordering::Relaxed) && app.overlay.registered {
+            if was_open && app.overlay.take_press() && app.overlay.registered {
                 app.overlay.toggle();
             }
             let active = app.overlay.open;
@@ -1175,7 +1662,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                         .unwrap_or_else(|e| e.into_inner())
                         .placement_generation;
                     let game_addr = app.overlay.game_hypr_addr.clone();
-                    let overlay_title = format!("{} Overlay", i18n::BRAND);
+                    let overlay_title = overlay_title();
                     let our_pid = std::process::id();
                     app._rt.spawn_blocking(move || {
                         for attempt in 0..16 {
@@ -1315,9 +1802,10 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     controller_window(app, &ctx, t, actions);
     community_window(app, &ctx, t, actions);
     steam_pages_window(app, &ctx, t, actions);
-    crate::builtin::group_chat::modals(&ctx, t, &app.state, &app.client, &mut app.overlay.group_ui);
+    invite::window(app, &ctx, t, actions);
+    crate::builtin::group_chat::modals(&ctx, t, &app.state, &app.client, &mut app.overlay.group_ui, actions);
     crate::builtin::chat_render::show_lightbox(&ctx, t);
-    if active && ctx.embed_viewports() {
+    if draws_own_cursor(active, ctx.embed_viewports(), app.overlay.ingame.as_ref().is_some_and(|s| s.os_cursor)) {
         software_cursor(&ctx);
     }
     if app.overlay.notes_dirty.is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(1)) {
@@ -1484,6 +1972,8 @@ fn strip_button(ui: &mut Ui, t: &Theme, icon: &str, label: &str, on: bool, badge
 }
 
 
+mod page_tabs;
+
 fn steam_pages_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut Vec<Action>) {
     let screen = ctx.content_rect();
     let pos = pos2(screen.left() + 120.0, STRIP + 24.0);
@@ -1492,82 +1982,9 @@ fn steam_pages_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, action
         if std::mem::take(&mut app.overlay.raise_pages) {
             ctx.move_to_top(ui.layer_id());
         }
-        steam_pages_tabs(app, ui, t, actions);
+        page_tabs::steam_pages_tabs(app, ui, t, actions);
         aurora_page(app, ui, t, actions);
     });
-}
-
-fn steam_pages_tabs(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
-    let specs = app.registry.pages();
-    egui::Frame::new()
-        .fill(t.chrome)
-        .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(t.corner_small())
-        .inner_margin(Margin::same(6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.menu_button(format!("{} {}", icons::PLUS, icons::CARET_DOWN), |ui| {
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        for page in &specs {
-                            if ui.button(i18n::tr_dyn(&page.title)).clicked() {
-                                app.overlay.show_page(page.id.clone(), None);
-                                ui.close();
-                            }
-                        }
-                    });
-                }).response.on_hover_text(t!("Open a tab"));
-                egui::ScrollArea::horizontal().id_salt("steam-pages-tabs").show(ui, |ui| {
-                    let tabs: Vec<_> = app.overlay.pages.iter().map(|tab| {
-                        let title = match (tab.page.as_str(), tab.arg.as_deref()) {
-                            ("store", Some(arg)) => arg.strip_prefix("app:").and_then(|id| id.parse().ok())
-                                .and_then(|id| app.state.app_name(id)).map(str::to_owned),
-                            (page, arg) => crate::builtin::hub::View::from_page(page, arg).map(|view| view.title(&app.state)),
-                        };
-                        let title = title.unwrap_or_else(|| specs.iter().find(|page| page.id == tab.page)
-                            .map(|page| i18n::tr_dyn(&page.title)).unwrap_or_else(|| tab.page.clone()));
-                        (tab.id, title)
-                    }).collect();
-                    for (id, title) in tabs {
-                        let selected = app.overlay.tab == Some(id);
-                        ui.push_id(id, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                if w::nav_tab(ui, t, &title, selected, 32.0).clicked() {
-                                    app.overlay.tab = Some(id);
-                                }
-                                if w::icon_button_sized(ui, t, icons::X, t!("Close tab"), false, 0, 24.0).clicked() {
-                                    app.overlay.pages.retain(|tab| tab.id != id);
-                                    if selected {
-                                        app.overlay.tab = app.overlay.pages.last().map(|tab| tab.id);
-                                    }
-                                }
-                            });
-                        });
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label(w::text(icons::LINK, 15.0, t.link_color()));
-                let submit = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let open = w::button(ui, t, None, t!("Open"), w::Kind::Secondary, w::Size::Sm).clicked();
-                    let input = ui.add(egui::TextEdit::singleline(&mut app.overlay.steam_link)
-                        .hint_text(t!("Paste a Steam link"))
-                        .char_limit(2048)
-                        .desired_width(ui.available_width()));
-                    open || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                }).inner;
-                if submit {
-                    let raw = app.overlay.steam_link.trim();
-                    if crate::links::is_aurora_link(raw) {
-                        app.overlay.pending_steam_links.push(raw.to_owned());
-                        app.overlay.steam_link.clear();
-                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                    } else if !raw.is_empty() {
-                        actions.push(Action::Toast(t!("This Steam link isn't supported.").into()));
-                    }
-                }
-            });
-        });
 }
 
 fn aurora_page(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
@@ -1617,8 +2034,10 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
     }
     let opacity = if active { 1.0 } else { s.opacity };
     let (mut close, mut pin, mut level) = (false, false, s.opacity);
+    let id = egui::Id::unique(("ov-window", win as u8));
+    panel_layout::restore(ctx, id);
     egui::Window::new(title)
-        .id(egui::Id::unique(("ov-window", win as u8)))
+        .id(id)
         .title_bar(false)
         .frame(window_frame(t, opacity))
         .default_pos(pos)
@@ -1628,29 +2047,39 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
         .movable(active)
         .interactable(active)
         .collapsible(false)
-        .show(ctx, |ui| {
+        .show(ctx, |window_ui| {
+            // egui grows the window to fit the resize UI's measured content.
+            let bounds = window_ui.available_rect_before_wrap();
+            window_ui.advance_cursor_after_rect(bounds);
+            if window_ui.is_sizing_pass() {
+                return;
+            }
+            let mut ui = window_ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            ui.set_clip_rect(ui.clip_rect().intersect(bounds));
             ui.multiply_opacity(opacity.max(0.35));
             if active {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(w::text_bold(title, 15.0, t.text)).truncate().selectable(false));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::containers::Sides::new().shrink_left().wrap().show(
+                    &mut ui,
+                    |ui| ui.add(egui::Label::new(w::text_bold(title, 15.0, t.text)).wrap().selectable(false)),
+                    |ui| ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         close = w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked();
-                        if win != Win::Pages {
+                        if !matches!(win, Win::Pages | Win::Invite) {
                             let tip = if s.pinned { t!("Unpin: hide this window when the overlay closes") } else { t!("Pin: keep this window over the game") };
                             pin = w::icon_button(ui, t, if s.pinned { icons::PUSH_PIN_SLASH } else { icons::PUSH_PIN }, tip, s.pinned, 0).clicked();
                         }
                         if s.pinned {
                             ui.add(egui::Slider::new(&mut level, 0.2..=1.0).show_value(false)).on_hover_text(t!("Opacity over the game"));
                         }
-                    });
-                });
+                    }),
+                );
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(4.0);
             }
-            body(app, ui);
+            body(app, &mut ui);
         });
+    panel_layout::save(ctx, id);
     let s = app.overlay.win_mut(win);
     s.opacity = level;
     if pin {
@@ -1699,12 +2128,11 @@ fn overview_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
             ui.add_space(10.0);
             match app.state.achievements.get(&id).copied() {
                 Some((done, all)) if all > 0 => {
-                    ui.horizontal(|ui| {
-                        ui.label(w::caption_text(&t, t!("ACHIEVEMENTS")));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(w::text(t!("{done} of {all}", done = done, all = all), 12.5, t.text_dim));
-                        });
-                    });
+                    egui::containers::Sides::new().shrink_left().wrap().show(
+                        ui,
+                        |ui| ui.label(w::caption_text(t, t!("ACHIEVEMENTS"))),
+                        |ui| ui.label(w::text(t!("{done} of {all}", done = done, all = all), 12.5, t.text_dim)),
+                    );
                     w::progress(ui, t, done as f32 / all as f32, ui.available_width());
                     ui.add_space(6.0);
                     if w::button(ui, t, Some(icons::TROPHY), t!("View achievements"), w::Kind::Secondary, w::Size::Sm).clicked() {
@@ -1883,68 +2311,55 @@ fn friends_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &
 }
 
 fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, id: model::SteamId, actions: &mut Vec<Action>) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
-    if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
-        return;
-    }
-    let persona = app.state.persona(id);
-    let p = &persona;
-    // The pointer anywhere on the row, its quick buttons included: those take
-    // the hover from the row, and checking the row alone made them flicker.
-    let over = ui.rect_contains_pointer(rect);
-    let hover = over || resp.hovered() || resp.context_menu_opened();
-    if hover || app.overlay.chat_with == Some(crate::builtin::group_chat::ChatTarget::Friend(p.steam_id)) {
-        ui.painter().rect_filled(rect, t.corner_small(), t.surface_hover);
-    }
-    let av = Rect::from_min_size(rect.min + vec2(4.0, 7.0), vec2(32.0, 32.0));
-    let offline = p.state == PersonaState::Offline;
-    if !w::paint_cover(ui, av, &art::avatar(p.avatar_hash.as_deref()), CornerRadius::same(4)) {
-        w::skeleton(ui, t, av, CornerRadius::same(4));
-    }
-    if offline {
-        ui.painter().rect_filled(av, CornerRadius::same(4), Color32::from_black_alpha(110));
-    }
-    let color = crate::shell::status_color(t, p);
-    let name_color = if p.in_game() { t.in_game } else if offline { t.text_dim } else { t.text };
-    ui.painter().text(pos2(av.right() + 10.0, rect.top() + 15.0), Align2::LEFT_CENTER, &p.name, w::font_semibold(13.5), name_color);
-    ui.painter().text(pos2(av.right() + 10.0, rect.top() + 32.0), Align2::LEFT_CENTER, crate::shell::status_text(&app.state, p), w::font(11.5), if offline { t.text_faint } else { color });
-    let unread = app.state.unread.get(&p.steam_id).copied().unwrap_or(0);
-    if unread > 0 {
-        let c = pos2(rect.right() - 14.0, rect.center().y);
-        ui.painter().circle_filled(c, 9.0, t.accent);
-        ui.painter().text(c, Align2::CENTER_CENTER, unread.to_string(), w::font_bold(10.5), Color32::WHITE);
-    }
-    // Quick actions on hover, like Steam's overlay. The invite matches what
-    // the game reports: its lobby, its match (join string), or just the game.
+    let p = &app.state.persona(id);
+    let row_id = egui::Id::unique(("overlay-friend", id));
+    let previous = ui.ctx().read_response(row_id);
+    let over = previous.as_ref().is_some_and(|r| ui.rect_contains_pointer(r.rect));
+    let hover = over || previous.is_some_and(|r| r.context_menu_opened());
+    let selected = app.overlay.chat_with == Some(crate::builtin::group_chat::ChatTarget::Friend(id));
+    let unread = app.state.unread.get(&id).copied().unwrap_or(0);
     let options = crate::shell::invite_options(&app.state);
     let mut invite = None;
-    if over && unread == 0 {
-        let mut x = rect.right() - 6.0;
-        let mut button = |ui: &mut Ui, icon: &str, tip: &str| -> bool {
-            let r = Rect::from_center_size(pos2(x - 14.0, rect.center().y), vec2(28.0, 28.0));
-            x -= 32.0;
-            let b = ui.interact(r, egui::Id::unique(("ov-act", p.steam_id, icon)), Sense::click());
-            ui.painter().rect_filled(r, CornerRadius::same(6), if b.hovered() { t.accent } else { t.raised });
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, w::font(14.0), if b.hovered() { t.on_accent } else { t.text });
-            b.on_hover_text(tip).clicked()
-        };
-        if let Some((best, label)) = options.first() {
-            if button(ui, icons::USER_PLUS, label) {
-                invite = Some(best.clone());
-            }
-        }
-        if button(ui, icons::CHAT, t!("Send a message")) {
-            open_chat(app, p.steam_id, actions);
-        }
-    }
+    let mut chat = false;
+    let resp = ui.scope_builder(egui::UiBuilder::new().id(row_id).sense(Sense::click()), |ui| {
+        let frame = egui::Frame::new()
+            .corner_radius(t.corner_small())
+            .fill(if hover || selected { t.surface_hover } else { Color32::TRANSPARENT })
+            .inner_margin(Margin::symmetric(4, 7));
+        frame.show(ui, |ui| {
+            egui::containers::Sides::new().height(32.0).shrink_left().show(
+                ui,
+                |ui| friend_identity(&app.state, ui, t, p),
+                |ui| {
+                    if unread > 0 {
+                        w::pill(ui, &unread.to_string(), t.on_accent, t.accent);
+                    } else if over {
+                        if w::icon_button_sized(ui, t, icons::CHAT, t!("Send a message"), false, 0, 28.0).clicked() {
+                            chat = true;
+                        }
+                        if let Some((best, label)) = options.first() {
+                            if w::icon_button_sized(ui, t, icons::USER_PLUS, label, false, 0, 28.0).clicked() {
+                                invite = Some(best.clone());
+                            }
+                        }
+                    }
+                },
+            );
+            ui.set_min_width(ui.available_width());
+        });
+    }).response;
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.clicked() {
+    if chat || resp.clicked() {
         open_chat(app, p.steam_id, actions);
     }
     resp.context_menu(|ui| {
-        if ui.button(format!("{}  {}", icons::CHAT, t!("Send a message"))).clicked() {
-            open_chat(app, p.steam_id, actions);
-            ui.close();
+        let mut chosen = Vec::new();
+        crate::friend_game::avatar_menu(ui, t, &app.state, p, &mut chosen);
+        for action in chosen {
+            match action {
+                Action::OpenChat(id) => open_chat(app, id, actions),
+                other => actions.push(other),
+            }
         }
         for (option, label) in &options {
             if ui.button(format!("{}  {}", icons::USER_PLUS, label)).clicked() {
@@ -1952,14 +2367,30 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, id: model::SteamId, ac
                 ui.close();
             }
         }
-        if ui.button(format!("{}  {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
-            actions.push(Action::Navigate { page: "profile".into(), arg: Some(p.steam_id.to_string()) });
-            ui.close();
-        }
     });
     if let Some(invite) = invite {
         crate::shell::send_invite(app, p, invite, actions);
     }
+}
+
+fn friend_identity(state: &client::State, ui: &mut Ui, t: &Theme, p: &Persona) {
+    let (avatar, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+    let offline = p.state == PersonaState::Offline;
+    if ui.is_rect_visible(avatar) {
+        if !w::paint_cover(ui, avatar, &art::avatar(p.avatar_hash.as_deref()), CornerRadius::same(4)) {
+            w::skeleton(ui, t, avatar, CornerRadius::same(4));
+        }
+        if offline {
+            ui.painter().rect_filled(avatar, CornerRadius::same(4), Color32::from_black_alpha(110));
+        }
+    }
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let name_color = if p.in_game() { t.in_game } else if offline { t.text_dim } else { t.text };
+        let status_color = if offline { t.text_faint } else { crate::shell::status_color(t, p) };
+        ui.add(egui::Label::new(w::text_semibold(&p.name, 13.5, name_color)).wrap().selectable(false));
+        ui.add(egui::Label::new(w::text(crate::shell::status_text(state, p), 11.5, status_color)).wrap().selectable(false));
+    });
 }
 
 pub(crate) fn open_chat(app: &mut SteamApp, id: SteamId, actions: &mut Vec<Action>) {
@@ -1989,7 +2420,8 @@ fn chat_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut
             let p = app.state.persona(id);
             ov_window(app, ctx, t, Win::Chat, &p.name, pos, vec2(440.0, 520.0), |app, ui| {
                 ui.horizontal(|ui| {
-                    w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 30.0, Some(crate::shell::status_color(t, &p)));
+                    let avatar = w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 30.0, Some(crate::shell::status_color(t, &p)));
+                    avatar.context_menu(|ui| crate::shell::friend_menu(app, ui, t, &p, actions));
                     ui.label(w::text(crate::shell::status_text(&app.state, &p), 12.5, t.text_dim));
                 });
                 ui.add_space(6.0);
@@ -2024,6 +2456,12 @@ fn chat_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut
     if !app.overlay.win(Win::Chat).open {
         app.overlay.chat_with = None;
     }
+}
+
+/// The in-game overlay draws its own arrow only where the system cursor is
+/// hidden (by the game), so there is never a second one.
+fn draws_own_cursor(active: bool, in_game: bool, os_cursor: bool) -> bool {
+    active && in_game && !os_cursor
 }
 
 /// Draw a crisp software arrow cursor inside the in-game overlay so games that
@@ -2219,8 +2657,9 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
+                            egui::containers::Sides::new().shrink_left().wrap().show(
+                                ui,
+                                |ui| ui.vertical(|ui| {
                                     ui.label(w::text_semibold(&opt.label, 13.0, t.text));
                                     let kind_lbl = match opt.origin {
                                         client::BindingOrigin::Template => t!("Template"),
@@ -2229,15 +2668,15 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
                                         _ => t!("Configuration"),
                                     };
                                     ui.label(w::text(kind_lbl, 11.5, t.text_dim));
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                }),
+                                |ui| {
                                     if active {
                                         w::pill(ui, t!("Active"), t.play, t.play.gamma_multiply(0.14));
                                     } else if w::button(ui, t, None, t!("Apply"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                         next_choice = Some(opt.choice.clone());
                                     }
-                                });
-                            });
+                                },
+                            );
                         });
                     ui.add_space(4.0);
                 }
@@ -2341,4 +2780,17 @@ fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
                 ui.add_space(6.0);
             }
         });
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::draws_own_cursor;
+
+    #[test]
+    fn the_overlay_draws_an_arrow_only_where_the_game_hid_the_cursor() {
+        assert!(draws_own_cursor(true, true, false), "the game hid the system cursor");
+        assert!(!draws_own_cursor(true, true, true), "the system cursor already shows");
+        assert!(!draws_own_cursor(true, false, false), "the window overlay has the system cursor");
+        assert!(!draws_own_cursor(false, true, false), "closed overlay");
+    }
 }

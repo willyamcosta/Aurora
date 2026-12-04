@@ -52,6 +52,9 @@ pub struct Props {
     pub ws_confirm: bool,
     pub dlc_search: String,
     pub(super) storage_dialog: Option<super::super::storage_ui::StorageDialog>,
+    /// General tab: the launch options Play can choose among, worked out once
+    /// per window (it reads the install and the compatibility tools).
+    pub(super) launch_choices: Option<Vec<usize>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -452,7 +455,27 @@ impl Library {
         }
     }
 
+    fn selected_launch_option(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, owned: Option<&OwnedApp>) {
+        let Some(owned) = owned else { return };
+        let Some(props) = self.props.as_mut() else { return };
+        let choices = props.launch_choices.get_or_insert_with(|| {
+            let dir = ctx.local.games.iter().find(|g| g.app_id == owned.app_id).map(|g| g.install_dir.clone());
+            dir.map(|dir| client::launch_choices(owned, &dir)).unwrap_or_default()
+        });
+        if choices.len() < 2 {
+            return;
+        }
+        section(ui, t, t!("Selected launch option"), t!("What Play starts. With Ask, Aurora asks each time, like Steam."), |ui| {
+            crate::launch_choice::selected_option_picker(ui, owned, choices);
+        });
+    }
+
     fn tab_general(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, owned: Option<&OwnedApp>) {
+        self.selected_launch_option(ui, t, ctx, owned);
+        #[cfg(target_os = "linux")]
+        section(ui, t, t!("Display server"), t!("XWayland lets the in-game overlay capture input."), |ui| {
+            crate::launch_choice::display_server_picker(ui, app);
+        });
         let steam_opts = ctx.local.steam_launch_options.get(&app).cloned();
         let mut imported = false;
         let s = self.settings_mut(app);

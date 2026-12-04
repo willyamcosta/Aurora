@@ -553,6 +553,8 @@ struct Online {
     drm_relaunch: std::collections::HashSet<AppId>,
     /// Two-letter country of this connection.
     country: String,
+    /// Counts store picks requests, so an answer to an older one is dropped.
+    recs_request: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The wallet's Steam currency code, once known (prices and cart country).
     wallet_currency: Option<i32>,
     /// Auth session tickets for games with our steamclient.
@@ -572,6 +574,10 @@ struct Online {
     persona_state: PersonaState,
     /// Games running while not connected: (start, in offline mode).
     unconnected_play: HashMap<AppId, (u64, bool)>,
+    /// Language of the last request for your own games, to reload them in.
+    my_games_language: Option<String>,
+    /// When to ask Steam for your play record again after a game closed.
+    my_games_reload_at: Option<tokio::time::Instant>,
     /// The running download was paused because the connection dropped.
     auto_paused: bool,
     /// Automatic downloads are allowed (the "Automatic updates" setting). When
@@ -587,6 +593,11 @@ struct Online {
     /// it didn't take; see `launch::prefix_setup`).
     prefix_setups: std::collections::HashSet<AppId>,
 }
+
+/// How long after a game closes to ask for your play record again: the
+/// headless host signs out up to ~5 s after the game, and Steam books the
+/// session only then.
+const MY_GAMES_SETTLE: Duration = Duration::from_secs(20);
 
 /// Seconds before reconnect attempt `n` (1, 2, …), like Steam: quick at
 /// first, then at most once a minute.
@@ -685,6 +696,7 @@ async fn online(
         official: HashMap::new(),
         drm_relaunch: Default::default(),
         country: String::new(),
+        recs_request: std::sync::Arc::default(),
         wallet_currency: None,
         auth: crate::ipc::Auth::new(info.public_ip),
         link: if offline_start { Link::Offline } else { Link::Online },
@@ -694,6 +706,8 @@ async fn online(
         probing: false,
         persona_state: PersonaState::Online,
         unconnected_play: HashMap::new(),
+        my_games_language: None,
+        my_games_reload_at: None,
         auto_paused: false,
         auto_downloads: true,
         cache_dirty: false,
@@ -760,6 +774,7 @@ async fn online(
     macro_rules! launch_now {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
+            crate::launch_entry::start_run_with(app_id, args.entry);
             let app = st.apps.get(&app_id);
             let mode = app.map(|app| st.game_launch_mode(app, &install_dir, args.controller));
             if let Err(e) = launch::safe_connect_args(&args.connect) {
@@ -857,6 +872,7 @@ async fn online(
     macro_rules! launch_cloud {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
+            crate::launch_entry::start_run_with(app_id, args.entry);
             if let Err(e) = launch::safe_connect_args(&args.connect) {
                 sink(Event::Error(e));
             } else {
@@ -1007,7 +1023,15 @@ async fn online(
                     } else {
                         // Like Steam: subscribed Workshop items are downloaded
                         // (or updated) before the game starts, then cloud saves.
+                        crate::launch_entry::start_run_with(app_id, args.entry);
                         let sync = if let Some(app) = st.apps.get(&app_id) {
+                            if !st.running.contains_key(&app_id) && args.entry.is_none() && crate::launch_entry::selected_launch(app_id).is_none() {
+                                let choices = launch::launch_choices(app, &install_dir);
+                                if choices.len() > 1 {
+                                    sink(Event::LaunchChoice { app_id, install_dir, args, choices });
+                                    continue;
+                                }
+                            }
                             let mode = st.game_launch_mode(app, &install_dir, args.controller);
                             if !st.running.contains_key(&app_id) && launch::needs_anti_cheat_warning(app, &install_dir, &mode) {
                                 sink(Event::AntiCheatWarning { app_id, install_dir, args, skip_cloud: false });
@@ -1206,7 +1230,14 @@ async fn online(
                     // Steam's own lobby invite: it lets them in (private and
                     // friends-only lobbies) and Steam writes the [lobbyinvite]
                     // chat message every client shows.
-                    crate::ipc::lobby_invite(&st.conn, app_id, lobby, friend);
+                    if let Err(e) = crate::ipc::lobby_invite(&st.conn, app_id, lobby, friend) {
+                        sink(Event::Error(format!("Couldn't send the invite: {e}")));
+                    }
+                }
+                Some(Command::InviteToGame { app_id, connect, friend }) => {
+                    if let Err(e) = crate::ipc::game_invite(&st.conn, app_id, st.me, friend, &connect) {
+                        sink(Event::Error(format!("Couldn't send the invite: {e}")));
+                    }
                 }
                 Some(Command::LoadHistory { friend }) => st.load_history(friend, sink),
                 Some(Command::LoadProfile { steam_id }) => st.load_profile(steam_id, sink),
@@ -1529,10 +1560,14 @@ async fn online(
                         sink(Event::MyReview { app_id, result: Ok(None) });
                     }
                 }),
-                Some(Command::LoadStoreRecommendations { language }) => {
-                    let (conn, sink) = (conn.clone(), sink.clone());
+                Some(Command::LoadStoreRecommendations { language, country }) => {
+                    let (conn, sink, latest) = (conn.clone(), sink.clone(), st.recs_request.clone());
+                    let request = latest.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     tokio::spawn(async move {
-                        sink(Event::StoreRecommendations(crate::store_recs::load(&conn, &language).await));
+                        let recs = crate::store_recs::load(&conn, &language, &country).await;
+                        if latest.load(std::sync::atomic::Ordering::Relaxed) == request {
+                            sink(Event::StoreRecommendations(recs));
+                        }
                     });
                 }
                 Some(Command::SendTradeOffer { partner, token, message, give, take }) => st.with_web(sink, move |web, sink| async move {
@@ -1677,7 +1712,12 @@ async fn online(
                 Some(Command::LoadSupportTicket { id, url }) => st.support_ticket(id, url, sink),
                 Some(Command::CancelListing { listing_id }) => st.cancel_listing(listing_id, sink),
                 Some(Command::CancelBuyOrder { order_id }) => st.cancel_buy_order(order_id, sink),
-                Some(Command::LoadPlayerGames { steam_id, language }) => st.load_player_games(steam_id, language, sink),
+                Some(Command::LoadPlayerGames { steam_id, language }) => {
+                    if steam_id == st.me {
+                        st.my_games_language = Some(language.clone());
+                    }
+                    st.load_player_games(steam_id, language, sink);
+                }
                 Some(Command::LoadAchievementProgress { app_ids }) => st.load_achievement_progress(app_ids, sink),
                 Some(Command::LoadAchievements { app_id, language }) => st.load_achievements(app_id, language, None, sink),
                 Some(Command::CheckAchievementUnlocks { app_id, language, since, seen }) => {
@@ -1918,10 +1958,15 @@ async fn online(
                     st.playing = None;
                     let _ = games_played(&conn, None);
                 }
+                st.reload_my_games_later();
                 sink(Event::GameStopped { app_id });
                 if st.drm_relaunch.remove(&app_id) {
                     sink(Event::RelaunchForSteamDrm { app_id });
                 }
+            }
+            _ = sleep_until(st.my_games_reload_at), if st.my_games_reload_at.is_some() => {
+                st.my_games_reload_at = None;
+                st.reload_my_games(sink);
             }
             _ = sleep_until(retry_at), if retry_at.is_some() && !connecting => {
                 retry_at = None;
@@ -2363,6 +2408,9 @@ impl Online {
     }
 
     async fn send_direct_message(conn: Connection, sink: Sink, me: SteamId, to: SteamId, text: String) {
+        // Shown at once, like Steam: waiting for Steam's answer made sending feel
+        // slow. If Steam echoes it back, the state drops that duplicate.
+        sink(Event::Message(model::chat::own_message(me, to, &text, unix_now())));
         let r: Result<CFriendMessagesSendMessageResponse, _> = conn
             .call(
                 "FriendMessages.SendMessage#1",
@@ -2375,20 +2423,9 @@ impl Online {
                 },
             )
             .await;
-        match r {
-            Ok(r) => {
-                let parsed = model::chat::parse_message(if r.modified_message().is_empty() { &text } else { r.modified_message() });
-                sink(Event::Message(model::ChatMessage {
-                    friend: to,
-                    from: me,
-                    text: parsed.text,
-                    time: r.server_timestamp() as u64,
-                    invite: parsed.invite,
-                    group_invite: parsed.group_invite,
-                    media: parsed.media,
-                }))
-            }
-            Err(e) => sink(Event::Error(format!("Message not sent: {e}"))),
+        if let Err(e) = r {
+            sink(Event::MessageNotSent { friend: to, text });
+            sink(Event::Error(format!("Message not sent: {e}")));
         }
     }
 
@@ -3089,29 +3126,28 @@ impl Online {
             let schema_request = CPlayerGetGameAchievementsRequest { appid: Some(app_id), language: Some(language), hash_only: Some(false) };
             let user_request = CPlayerGetUserAchievementsRequest { steamid: Some(me), appid: Some(app_id) };
             let get_schema = conn.call::<_, CPlayerGetGameAchievementsResponse>("Player.GetGameAchievements#1", &schema_request);
-            let get_unlocks = async {
+            let get_player = async {
                 conn.call::<_, CPlayerGetUserAchievementsResponse>("Player.GetUserAchievements#1", &user_request)
                     .await
-                    .map(|m| m.achievements.iter().filter(|a| a.unlocked()).map(|a| (a.internal_key(), a.unlock_time() as u64)).collect::<HashMap<_, _>>())
+                    .map(|m| crate::achievement_list::by_key(&m))
                     .unwrap_or_default()
             };
             let is_new = |key: u32, time: u64| {
                 watch.as_ref().is_some_and(|(since, seen)| time != 0 && time >= *since && !seen.contains(&key))
             };
-            let (schema, unlocked) = if watch.is_some() {
-                let unlocked = get_unlocks.await;
-                if !unlocked.iter().any(|(&key, &time)| is_new(key, time)) {
+            let (schema, player) = if watch.is_some() {
+                let player = get_player.await;
+                if !player.iter().any(|(&key, a)| a.unlocked() && is_new(key, a.unlock_time() as u64)) {
                     return;
                 }
-                (get_schema.await, unlocked)
+                (get_schema.await, player)
             } else {
-                tokio::join!(get_schema, get_unlocks)
+                tokio::join!(get_schema, get_player)
             };
             let result = match schema {
                 Err(_) if watch.is_some() => return,
                 Err(e) => Err(e.to_string()),
                 Ok(schema) => {
-                    let image = |file: &str| if file.is_empty() { String::new() } else { format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app_id}/{file}") };
                     let mut achievements = Vec::new();
                     let list = schema
                         .achievements
@@ -3119,16 +3155,7 @@ impl Online {
                         .filter(|a| !a.archived())
                         .map(|a| {
                             let key = a.internal_key();
-                            let achievement = model::Achievement {
-                                name: a.localized_name().to_string(),
-                                description: a.localized_desc().to_string(),
-                                icon: image(a.icon()),
-                                icon_gray: image(a.icon_gray()),
-                                hidden: a.hidden(),
-                                unlocked: unlocked.contains_key(&key),
-                                unlock_time: unlocked.get(&key).copied().unwrap_or(0),
-                                global_percent: a.player_percent_unlocked().parse().unwrap_or(0.0),
-                            };
+                            let achievement = crate::achievement_list::convert(app_id, a, player.get(&key));
                             if is_new(key, achievement.unlock_time) {
                                 achievements.push((key, achievement.clone()));
                             }
@@ -3144,6 +3171,25 @@ impl Online {
             };
             sink(Event::Achievements { app_id, result });
         });
+    }
+
+    /// Steam books a session into the account's play record once the game
+    /// stops being played; for the headless host that's when it signs out, a
+    /// few seconds after the game closes. Ask again after that, so a game's
+    /// page shows the session without restarting. The session loop fires it,
+    /// so it goes out on whatever connection is current by then, not one a
+    /// reconnect has since replaced.
+    fn reload_my_games_later(&mut self) {
+        self.my_games_reload_at = Some(tokio::time::Instant::now() + MY_GAMES_SETTLE);
+    }
+
+    fn reload_my_games(&self, sink: &Sink) {
+        if self.link != Link::Online {
+            return;
+        }
+        if let Some(language) = self.my_games_language.clone() {
+            self.load_player_games(self.me, language, sink);
+        }
     }
 
     fn load_player_games(&self, steam_id: SteamId, language: String, sink: &Sink) {
@@ -3318,6 +3364,8 @@ impl Online {
                 };
                 #[cfg(windows)]
                 let overlay: Option<(u16, String)> = None;
+                // The headless shim brings the game's overlay requests here.
+                let host_ipc = overlay.as_ref().map(|(_, tok)| self.ipc.env_value(tok));
                 let needs_vpad = launch::needs_aurora_input_route(app_id, args.controller);
                 let ctrl_override = crate::pads::effective_controller_override(app_id, args.controller);
                 let include_xbox = ctrl_override == 1
@@ -3348,11 +3396,17 @@ impl Online {
                 tokio::task::spawn_blocking(move || {
                     let started = || sink(Event::GameStarted { app_id });
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
+                    let host_ipc = host_ipc.as_deref();
                     let overlay_sink = sink.clone();
                     let profile = move |target: SteamId| overlay_sink(Event::GameOverlay { app_id, dialog: "user:steamid".into(), target: target.to_string() });
-                    let cloud_dir = match launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, vpad_started, Some(&stop_flag), started, profile) {
-                        Ok(()) if !steam_drm => Some(dir2),
-                        Ok(()) => None,
+                    let cloud_dir = match launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, host_ipc, vpad_started, Some(&stop_flag), started, profile) {
+                        Ok(failure) => {
+                            // A game that crashed may still have written saves worth uploading.
+                            if let Some(failure) = failure {
+                                sink(Event::Error(failure));
+                            }
+                            (!steam_drm).then_some(dir2)
+                        }
                         Err(e) => {
                             sink(Event::Error(e));
                             None
@@ -3429,7 +3483,7 @@ impl Online {
                             tokio::time::sleep(Duration::from_secs(300)).await;
                             launch::swap_loaded(&token);
                         });
-                        self.track(app_id, dir, child, sink, exit_tx)?;
+                        self.track(app_id, app.name.clone(), dir, child, sink, exit_tx)?;
                     }
                     Err(e) => {
                         launch::swap_exited(&token);
@@ -3456,7 +3510,7 @@ impl Online {
                         if let Some((_, tok)) = overlay {
                             self.launch_tokens.insert(app_id, tok);
                         }
-                        self.track(app_id, dir, child, sink, exit_tx)?;
+                        self.track(app_id, app.name.clone(), dir, child, sink, exit_tx)?;
                     }
                     Err(e) => {
                         if let Some((_, tok)) = overlay {
@@ -3471,7 +3525,7 @@ impl Online {
     }
 
     /// A game we started ourselves: we're the one "playing" it.
-    fn track(&mut self, app_id: AppId, dir: &std::path::Path, child: std::process::Child, sink: &Sink, exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>) -> Result<(), Error> {
+    fn track(&mut self, app_id: AppId, name: String, dir: &std::path::Path, child: std::process::Child, sink: &Sink, exit_tx: &mpsc::UnboundedSender<(AppId, Option<std::path::PathBuf>)>) -> Result<(), Error> {
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.running.insert(app_id, child.id());
         self.stop_flags.insert(app_id, stop_flag.clone());
@@ -3484,10 +3538,14 @@ impl Online {
             self.unconnected_play.insert(app_id, (unix_now(), self.link == Link::Offline));
         }
         sink(Event::GameStarted { app_id });
-        let tx = exit_tx.clone();
+        let (tx, sink) = (exit_tx.clone(), sink.clone());
         let dir_owned = dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let _ = tx.send((launch::wait_in_dir_cancellable(app_id, &dir_owned, child, Some(&stop_flag)), None));
+            let exit = launch::wait_in_dir_cancellable(&dir_owned, child, Some(&stop_flag));
+            if let Some(failure) = exit.launch_failure(&name) {
+                sink(Event::Error(failure));
+            }
+            let _ = tx.send((app_id, None));
         });
         Ok(())
     }
@@ -3713,8 +3771,10 @@ impl Online {
                 let _ = reply.send(Reply::Ok);
             }
             Request::LobbyInvite { lobby, user } => {
-                crate::ipc::lobby_invite(&conn, app_id, lobby, user);
-                let _ = reply.send(Reply::Ok);
+                let _ = reply.send(match crate::ipc::lobby_invite(&conn, app_id, lobby, user) {
+                    Ok(()) => Reply::Ok,
+                    Err(e) => Reply::Err { message: e.to_string() },
+                });
             }
             Request::Signal { to, data, lobby } => {
                 crate::ipc::signal(&conn, app_id, me, to, &data, lobby);
@@ -3857,14 +3917,26 @@ impl Online {
                 }
             }
             Request::Overlay { dialog, target } => {
+                // The invite dialog says what to invite to: its lobby, or the
+                // join string of a match (games on Valve's engine report them
+                // nowhere else).
+                // The one it names replaces the other, which may be stale.
+                if let Some(context) = invite_context(&dialog, &target) {
+                    let (lobby, connect) = match context {
+                        InviteContext::Lobby(lobby) => (Some(lobby), None),
+                        InviteContext::Connect(connect) => (None, Some(connect)),
+                    };
+                    _sink(Event::GameLobby { app_id, lobby });
+                    _sink(Event::GameConnect { app_id, connect });
+                }
                 _sink(Event::GameOverlay { app_id, dialog, target });
                 let _ = reply.send(Reply::Ok);
             }
             Request::GameInvite { friend, connect } => {
-                // Official clients drop invite markup from other clients; a
-                // steam://run link arrives as a normal, clickable message.
-                self.send_message(friend, invite_link(app_id, &connect), _sink);
-                let _ = reply.send(Reply::Ok);
+                let _ = reply.send(match crate::ipc::game_invite(&self.conn, app_id, self.me, friend, &connect) {
+                    Ok(()) => Reply::Ok,
+                    Err(e) => Reply::Err { message: e.to_string() },
+                });
             }
             Request::ServerList { filter, max } => {
                 tokio::spawn(async move {
@@ -4500,15 +4572,6 @@ fn lobby_of(connect: &str) -> u64 {
     0
 }
 
-/// `steam://run/<app>//<args>`: Steam starts the game with these arguments.
-fn invite_link(app_id: AppId, connect: &str) -> String {
-    let args: String = connect
-        .bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~+".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect();
-    format!("steam://run/{app_id}//{args}")
-}
-
 /// Fetch the user's Steam Family status, request personas for non-friend
 /// members/inviters, and emit `Event::Family`.
 async fn reload_family(gate: &tokio::sync::Mutex<()>, conn: &Connection, sink: &Sink, me: SteamId, language: &str) {
@@ -4527,13 +4590,32 @@ async fn reload_family(gate: &tokio::sync::Mutex<()>, conn: &Connection, sink: &
     sink(Event::Family { steam_id: me, result: r });
 }
 
+#[derive(Debug, PartialEq)]
+enum InviteContext {
+    Lobby(u64),
+    Connect(String),
+}
+
+/// What a game's invite dialog request invites to.
+fn invite_context(dialog: &str, target: &str) -> Option<InviteContext> {
+    match dialog {
+        "invite" => target.parse().ok().filter(|l| *l != 0).map(InviteContext::Lobby),
+        "invite_connect" => Some(target.trim()).filter(|c| !c.is_empty()).map(|c| InviteContext::Connect(c.to_string())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod invite_tests {
     #[test]
     fn connect_strings() {
+        use super::{InviteContext, invite_context};
+        assert_eq!(invite_context("invite", "109775243904435019"), Some(InviteContext::Lobby(109775243904435019)));
+        assert_eq!(invite_context("invite", "0"), None);
+        assert_eq!(invite_context("invite_connect", " +connect 1.2.3.4 "), Some(InviteContext::Connect("+connect 1.2.3.4".into())));
+        assert_eq!(invite_context("user:steamid", "1"), None);
         assert_eq!(super::lobby_of("+connect_lobby 109775243904435019"), 109775243904435019);
         assert_eq!(super::lobby_of("-dev +connect 1.2.3.4"), 0);
-        assert_eq!(super::invite_link(477160, "+connect_lobby 5"), "steam://run/477160//+connect_lobby%205");
     }
 }
 

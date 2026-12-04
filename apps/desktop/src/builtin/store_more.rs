@@ -766,29 +766,6 @@ impl Store {
         });
     }
 
-    // ---------- purchase box helpers ----------
-
-    /// The buy box's buttons, like Steam's: a wishlist heart and one
-    /// "Add to Cart" (or "In Cart") button. Gifts are chosen in the cart.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn purchase_actions(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, package: Option<u32>, name: &str, price: Option<(String, Option<String>, u8)>, owned: bool) {
-        let wished = self.is_wishlisted(ctx, id);
-        if !owned && w::heart_button(ui, t, wished, if wished { t!("On wishlist") } else { t!("Add to wishlist") }).clicked() {
-            self.toggle_wishlist(ctx, id, wished);
-        }
-        let Some(pkg) = package else { return };
-        let copies = ctx.state.cart.as_ref().map(|c| c.iter().filter(|l| l.package_id == pkg).count()).unwrap_or(0);
-        ui.add_space(6.0);
-        if copies > 0 {
-            let label = if copies > 1 { t!("In cart ({n})", n = copies).to_string() } else { t!("In cart").to_string() };
-            if w::button(ui, t, Some(icons::CART), &label, w::Kind::Play, w::Size::Lg).on_hover_text(t!("Add another copy, or make one a gift")).clicked() {
-                self.cart_popup = Some(CartPopup { app: id, package: pkg, name: name.to_string(), price, owned, waiting: false });
-            }
-        } else if w::button(ui, t, Some(icons::CART), t!("Add to cart"), w::Kind::Primary, w::Size::Lg).clicked() {
-            self.add_to_cart(ctx, id, pkg, name, price, owned);
-        }
-    }
-
     /// Add a copy like Steam does: for this account when it can be, else as
     /// a gift (already owned, or a copy for the account is in the cart).
     pub(super) fn add_to_cart(&mut self, ctx: &mut Ctx, app: AppId, package: u32, name: &str, price: Option<(String, Option<String>, u8)>, owned: bool) {
@@ -917,6 +894,7 @@ impl Store {
                         ui.add(egui::Label::new(w::text_medium(name, 14.0, if unnamed { t.text_dim } else { t.text })).truncate());
                         ui.add(egui::Label::new(w::text(crate::shell::status_text(ctx.state, p), 12.0, crate::shell::status_color(t, p))).truncate());
                     });
+                    crate::friend_game::page_context_menu(&r, t, ctx, p);
                     if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         g.to = Some(p.steam_id);
                     }

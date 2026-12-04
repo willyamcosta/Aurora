@@ -534,7 +534,8 @@ impl AccountPages {
                         egui::Frame::new().inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                w::avatar(ui, t, &art::avatar(avatar_hash.as_deref()), 28.0, Some(crate::shell::status_color(t, &p)));
+                                let avatar = w::avatar(ui, t, &art::avatar(avatar_hash.as_deref()), 28.0, Some(crate::shell::status_color(t, &p)));
+                                crate::friend_game::page_context_menu(&avatar, t, ctx, &p);
                                 ui.label(w::text_medium(&name, 13.5, t.text));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if w::button(ui, t, Some(icons::USER_PLUS), t!("Invite"), w::Kind::Secondary, w::Size::Sm).clicked() {
@@ -601,7 +602,8 @@ impl AccountPages {
                     w::panel(t).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(crate::shell::status_color(t, &p)));
+                            let avatar = w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(crate::shell::status_color(t, &p)));
+                            crate::friend_game::page_context_menu(&avatar, t, ctx, &p);
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(w::text_semibold(t!("{name} invited you to their family.", name = &inviter_name), 14.0, t.text));
@@ -742,7 +744,8 @@ impl AccountPages {
             w::panel(t).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 40.0, Some(crate::shell::status_color(t, &p)));
+                    let avatar = w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 40.0, Some(crate::shell::status_color(t, &p)));
+                    crate::friend_game::page_context_menu(&avatar, t, ctx, &p);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(w::text_semibold(&name, 14.5, t.text));
@@ -791,7 +794,8 @@ impl AccountPages {
                 w::panel(t).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 32.0, Some(crate::shell::status_color(t, &p)));
+                        let avatar = w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 32.0, Some(crate::shell::status_color(t, &p)));
+                        crate::friend_game::page_context_menu(&avatar, t, ctx, &p);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(w::text_semibold(&name, 14.0, t.text));

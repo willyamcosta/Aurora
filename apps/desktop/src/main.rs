@@ -7,10 +7,13 @@ mod bigpicture;
 mod builtin;
 mod chrome;
 mod demo;
+mod desktop_notify;
+mod friend_game;
 mod friends_window;
 mod image_cache;
 mod sized_images;
 mod ingame;
+mod launch_choice;
 mod launch_popup;
 mod links;
 mod login;
@@ -25,6 +28,7 @@ mod tray;
 #[cfg(target_os = "linux")]
 mod tray_linux;
 mod updater;
+mod window_fit;
 #[cfg(target_os = "linux")]
 mod wayland_activate;
 
@@ -48,6 +52,18 @@ fn main() -> eframe::Result {
     let request = link.as_deref().or_else(|| links::big_picture_request(std::env::args().skip(1))).unwrap_or("show");
     if !separate && links::forward_to_running(request, activation_token.as_deref()) {
         return Ok(());
+    }
+    // Taken before the window opens so two quick launches can't both start;
+    // the loser hands its link to the winner once that one listens.
+    if !separate && !links::claim_instance() {
+        match links::wait_for_owner(request, activation_token.as_deref()) {
+            links::Contender::Forwarded => return Ok(()),
+            links::Contender::Claimed => {}
+            links::Contender::GaveUp => {
+                eprintln!("Aurora is already running but not responding; close it and try again.");
+                std::process::exit(1);
+            }
+        }
     }
     // An update downloaded last time installs now, before the app opens.
     if !separate && updater::apply_pending_on_start() {

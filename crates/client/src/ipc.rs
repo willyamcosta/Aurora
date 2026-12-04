@@ -1019,8 +1019,23 @@ pub fn lobby_set_owner(conn: &Connection, app_id: AppId, lobby: u64, owner: u64)
     let _ = mms_send(conn, app_id, EMSG_MMS_SET_LOBBY_OWNER, &CMsgClientMmsSetLobbyOwner { app_id: Some(app_id), steam_id_lobby: Some(lobby), steam_id_new_owner: Some(owner) });
 }
 
-pub fn lobby_invite(conn: &Connection, app_id: AppId, lobby: u64, user: u64) {
-    let _ = mms_send(conn, app_id, EMSG_MMS_INVITE_TO_LOBBY, &CMsgClientMmsInviteToLobby { app_id: Some(app_id), steam_id_lobby: Some(lobby), steam_id_user_invited: Some(user) });
+pub fn lobby_invite(conn: &Connection, app_id: AppId, lobby: u64, user: u64) -> net::Result<()> {
+    mms_send(conn, app_id, EMSG_MMS_INVITE_TO_LOBBY, &CMsgClientMmsInviteToLobby { app_id: Some(app_id), steam_id_lobby: Some(lobby), steam_id_user_invited: Some(user) })
+}
+
+const EMSG_CLIENT_INVITE_TO_GAME: u32 = 7005;
+
+/// Steam's own game invite (`ClientInviteToGame`, what Valve's client sends
+/// for `InviteUserToGame`): Steam writes the `[gameinvite]` chat message
+/// every client shows as an invite. The game comes from the header's routing
+/// app id; without it Steam writes `appid="0"`. Markup sent as a plain chat
+/// message is stripped instead.
+pub fn game_invite(conn: &Connection, app_id: AppId, me: u64, friend: u64, connect: &str) -> net::Result<()> {
+    mms_send(conn, app_id, EMSG_CLIENT_INVITE_TO_GAME, &game_invite_message(me, friend, connect))
+}
+
+fn game_invite_message(me: u64, friend: u64, connect: &str) -> proto::CMsgClientInviteToGame {
+    proto::CMsgClientInviteToGame { steam_id_dest: Some(friend), steam_id_src: Some(me), connect_string: Some(connect.to_string()), ..Default::default() }
 }
 
 /// A P2P signalling message for another player, carried by Steam
@@ -1378,6 +1393,20 @@ pub fn steam_ui_language() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_overlay_requests_from_the_headless_shim() {
+        // The exact line crates/html_shim/src/aurora_ipc.rs writes.
+        let line = "{\"token\":\"tok\",\"pid\":9,\"req\":{\"t\":\"Overlay\",\"dialog\":\"user:steamid\",\"target\":\"say \\\"hi\\\"\\u000a\"}}";
+        let env: protocol::Envelope = serde_json::from_str(line).unwrap();
+        assert_eq!(env.token, "tok");
+        assert!(matches!(env.req, Request::Overlay { ref dialog, ref target } if dialog == "user:steamid" && target == "say \"hi\"\n"));
+    }
+    #[test]
+    fn game_invites_name_both_players_and_the_join_arguments() {
+        let m = game_invite_message(1, 2, "+connect_lobby 5");
+        assert_eq!((m.steam_id_src(), m.steam_id_dest(), m.connect_string()), (1, 2, "+connect_lobby 5"));
+    }
 
     /// Binary KeyValues writer for test schemas.
     fn kv(obj: &vdf::Obj, out: &mut Vec<u8>) {

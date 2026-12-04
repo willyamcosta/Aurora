@@ -15,14 +15,18 @@ pub const QUEUES: [(i32, &str); 4] = [
     (9, "coming_soon"), // RecommendedComingSoon
 ];
 
-async fn queue(conn: &Connection, kind: i32) -> Vec<AppId> {
-    let req = CStoreGetDiscoveryQueueRequest {
+fn queue_request(kind: i32, country: &str) -> CStoreGetDiscoveryQueueRequest {
+    CStoreGetDiscoveryQueueRequest {
         queue_type: Some(kind),
+        country_code: Some(country.to_string()),
         rebuild_queue_if_stale: Some(true),
         settings: Some(CStoreDiscoveryQueueSettings { exclude_soundtracks: Some(true), exclude_videos: Some(true), exclude_software: Some(true), exclude_dlc: Some(true), ..Default::default() }),
         ..Default::default()
-    };
-    match conn.call::<_, CStoreGetDiscoveryQueueResponse>("Store.GetDiscoveryQueue#1", &req).await {
+    }
+}
+
+async fn queue(conn: &Connection, kind: i32, country: &str) -> Vec<AppId> {
+    match conn.call::<_, CStoreGetDiscoveryQueueResponse>("Store.GetDiscoveryQueue#1", &queue_request(kind, country)).await {
         Ok(r) => r.appids,
         Err(e) => {
             tracing::warn!("store: discovery queue {kind} failed: {e}");
@@ -32,8 +36,8 @@ async fn queue(conn: &Connection, kind: i32) -> Vec<AppId> {
 }
 
 /// Everything at once; a source that fails is left empty.
-pub async fn load(conn: &Connection, language: &str) -> StoreRecommendations {
-    let queues = queues(conn).await;
+pub async fn load(conn: &Connection, language: &str, country: &str) -> StoreRecommendations {
+    let queues = queues(conn, country).await;
     let friends = conn
         .call::<_, CStoreGetTrendingAppsAmongFriendsResponse>("Store.GetTrendingAppsAmongFriends#1", &CStoreGetTrendingAppsAmongFriendsRequest { num_apps: Some(24), num_top_friends: Some(3) })
         .await
@@ -47,15 +51,36 @@ pub async fn load(conn: &Connection, language: &str) -> StoreRecommendations {
         .await
         .map(|r| r.tags.iter().map(|t| (t.tagid(), t.name().to_string())).collect())
         .unwrap_or_default();
-    StoreRecommendations { queues, friends, tags }
+    StoreRecommendations { country: country.to_string(), queues, friends, tags }
 }
 
-async fn queues(conn: &Connection) -> Vec<(String, Vec<AppId>)> {
+async fn queues(conn: &Connection, country: &str) -> Vec<(String, Vec<AppId>)> {
     let mut out = Vec::new();
+    if country.is_empty() {
+        // Steam fails every queue without one; the store asks again once
+        // Steam has told us the country.
+        return out;
+    }
     // Steam builds each queue on its side; asking one after another keeps
     // the connection's request queue short.
     for (kind, id) in QUEUES {
-        out.push((id.to_string(), queue(conn, kind).await));
+        out.push((id.to_string(), queue(conn, kind, country).await));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_requests_carry_the_country() {
+        // Steam answers every queue type with a plain failure when the
+        // request has no country.
+        for (kind, _) in QUEUES {
+            let req = queue_request(kind, "SE");
+            assert_eq!(req.queue_type, Some(kind));
+            assert_eq!(req.country_code.as_deref(), Some("SE"));
+        }
+    }
 }

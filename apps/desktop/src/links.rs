@@ -4,15 +4,47 @@
 //!   (Settings → Interface). The previous handler is saved so it can be
 //!   restored with one click.
 //! - Only one copy runs: a second launch (e.g. from a link or shortcut)
-//!   forwards its link to the running window over localhost and exits.
+//!   forwards its link to the running window and exits (see [`instance`]).
+
+mod instance;
+pub use instance::claim as claim_instance;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(any(test, not(unix)))]
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::sync::mpsc;
 
-const PORT: u16 = 47_630;
+/// A connection carrying one forwarded link.
+trait LinkConn: Read + Write {
+    fn set_timeouts(&self, limit: Duration) -> std::io::Result<()>;
+    /// Whether the other end may be another local Aurora at all.
+    fn trusted_peer(&self) -> bool;
+}
+
+#[cfg(any(test, not(unix)))]
+impl LinkConn for TcpStream {
+    fn set_timeouts(&self, limit: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(limit))?;
+        self.set_write_timeout(Some(limit))
+    }
+    fn trusted_peer(&self) -> bool {
+        self.peer_addr().is_ok_and(|a| a.ip().is_loopback())
+    }
+}
+
+#[cfg(unix)]
+impl LinkConn for std::os::unix::net::UnixStream {
+    fn set_timeouts(&self, limit: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(limit))?;
+        self.set_write_timeout(Some(limit))
+    }
+    // The socket sits in a folder only this user can open.
+    fn trusted_peer(&self) -> bool {
+        true
+    }
+}
 
 /// Validate an external web URL, allowing only `https://` and `http://` URLs
 /// with a non-empty host and no Windows backslash/UNC authority tricks.
@@ -403,14 +435,13 @@ fn parse_request(payload: &str) -> Option<LinkRequest> {
     (!arg.contains(['\r', '\n']) && is_allowed_payload(arg)).then(|| LinkRequest { arg: arg.to_owned(), activation_token })
 }
 
-fn accept_one(mut stream: TcpStream, expected_token: &str) -> Option<LinkRequest> {
-    if !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+fn accept_one(mut stream: impl LinkConn, expected_token: &str) -> Option<LinkRequest> {
+    if !stream.trusted_peer() {
         return None;
     }
-    stream.set_read_timeout(Some(LISTEN_TIMEOUT)).ok()?;
-    stream.set_write_timeout(Some(LISTEN_TIMEOUT)).ok()?;
+    stream.set_timeouts(LISTEN_TIMEOUT).ok()?;
     let mut line = String::new();
-    BufReader::new((&stream).take(MAX_LINE_BYTES)).read_line(&mut line).ok()?;
+    BufReader::new(Read::by_ref(&mut stream).take(MAX_LINE_BYTES)).read_line(&mut line).ok()?;
     if !line.ends_with('\n') {
         return None;
     }
@@ -424,10 +455,9 @@ fn accept_one(mut stream: TcpStream, expected_token: &str) -> Option<LinkRequest
     Some(request)
 }
 
-fn forward_line(addr: SocketAddr, line: &str) -> std::io::Result<bool> {
-    let mut stream = TcpStream::connect_timeout(&addr, FORWARD_TIMEOUT)?;
-    stream.set_read_timeout(Some(FORWARD_TIMEOUT))?;
-    stream.set_write_timeout(Some(FORWARD_TIMEOUT))?;
+fn forward_line<S: LinkConn>(connect: &impl Fn() -> std::io::Result<S>, line: &str) -> std::io::Result<bool> {
+    let mut stream = connect()?;
+    stream.set_timeouts(FORWARD_TIMEOUT)?;
     stream.write_all(line.as_bytes())?;
     stream.flush()?;
     let mut ack = String::new();
@@ -438,7 +468,7 @@ fn forward_line(addr: SocketAddr, line: &str) -> std::io::Result<bool> {
     }
 }
 
-fn forward_with(addr: SocketAddr, token_file: &Path, arg: &str, activation_token: Option<&str>) -> bool {
+fn forward_with<S: LinkConn>(connect: impl Fn() -> std::io::Result<S>, token_file: &Path, arg: &str, activation_token: Option<&str>) -> bool {
     let arg = arg.trim();
     if arg.contains(['\r', '\n']) || !is_allowed_payload(arg) {
         return false;
@@ -449,40 +479,72 @@ fn forward_with(addr: SocketAddr, token_file: &Path, arg: &str, activation_token
     {
         let line = format!("{token} activate {encoded}\n");
         if line.len() as u64 <= MAX_LINE_BYTES {
-            match forward_line(addr, &line) {
+            match forward_line(&connect, &line) {
                 // Older listeners close an unrecognized request without an acknowledgement.
                 Ok(false) => {}
                 result => return result.unwrap_or(false),
             }
         }
     }
-    forward_line(addr, &format!("{token} {arg}\n")).unwrap_or(false)
+    forward_line(&connect, &format!("{token} {arg}\n")).unwrap_or(false)
 }
 
 /// Try to hand `arg` to an already-running copy. Returns true if it did.
 pub fn forward_to_running(arg: &str, activation_token: Option<&str>) -> bool {
-    forward_with(SocketAddr::from(([127, 0, 0, 1], PORT)), &token_path(), arg, activation_token)
+    forward_with(instance::connect, &token_path(), arg, activation_token)
+}
+
+/// What a launch that didn't get the instance lock ended up doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Contender {
+    /// The running copy took the link: this launch is done.
+    Forwarded,
+    /// The other copy went away and this one holds the lock now.
+    Claimed,
+    /// The other copy holds the lock but never answered.
+    GaveUp,
+}
+
+/// Another copy holds the instance but may still be opening its window:
+/// hand it `arg` once it listens, or take over if it quits first.
+pub fn wait_for_owner(arg: &str, activation_token: Option<&str>) -> Contender {
+    const WAIT: Duration = Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    while started.elapsed() < WAIT {
+        if forward_to_running(arg, activation_token) {
+            return Contender::Forwarded;
+        }
+        if instance::claim() {
+            return Contender::Claimed;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Contender::GaveUp
 }
 
 /// Listen for authenticated links from later launches. Each line received
 /// carries `<token> <link|show>` or `<token> activate ["<link|show>","<activation token>"]`.
 pub fn listen(ctx: egui::Context) -> mpsc::Receiver<LinkRequest> {
     let (tx, rx) = mpsc::channel();
-    if let Ok(listener) = TcpListener::bind(("127.0.0.1", PORT)) {
-        let token = generate_token();
-        if let Err(e) = write_token_file(&token_path(), &token) {
-            tracing::warn!("links listener disabled: couldn't write instance token: {e}");
-            return rx;
-        }
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                if let Some(payload) = accept_one(stream, &token) {
-                    let _ = tx.send(payload);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }
-            }
-        });
+    // `--separate` copies and ones that never got the lock don't listen, so
+    // they can't take links (or the socket) away from the copy that has it.
+    if !instance::is_owner() {
+        return rx;
     }
+    let Some(listener) = instance::bind() else { return rx };
+    let token = generate_token();
+    if let Err(e) = write_token_file(&token_path(), &token) {
+        tracing::warn!("links listener disabled: couldn't write instance token: {e}");
+        return rx;
+    }
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if let Some(payload) = accept_one(stream, &token) {
+                let _ = tx.send(payload);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        }
+    });
     rx
 }
 
@@ -624,6 +686,7 @@ fn shortcut_runs(text: &str, app_id: u32) -> bool {
 #[cfg(test)]
 mod ipc_auth_tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn activation_payload_preserves_legacy_messages_and_rejects_line_breaks() {
@@ -658,7 +721,7 @@ mod ipc_auth_tests {
             assert!(request.activation_token.is_none());
         });
 
-        assert!(forward_with(addr, &path, "show", Some("desktop-123")));
+        assert!(forward_with(|| TcpStream::connect(addr), &path, "show", Some("desktop-123")));
         receiver.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -713,11 +776,11 @@ mod ipc_auth_tests {
         let idle = TcpStream::connect(addr).unwrap();
         let t0 = std::time::Instant::now();
 
-        assert!(forward_with(addr, &tok_path, "show", None));
+        assert!(forward_with(|| TcpStream::connect(addr), &tok_path, "show", None));
         assert!(t0.elapsed() < Duration::from_secs(3), "idle client hung listener!");
         drop(idle);
-        assert!(forward_with(addr, &tok_path, "steam://rungameid/570", Some("desktop-123")));
-        assert!(!forward_with(addr, &tok_path, "https://evil.example", Some("desktop-123")));
+        assert!(forward_with(|| TcpStream::connect(addr), &tok_path, "steam://rungameid/570", Some("desktop-123")));
+        assert!(!forward_with(|| TcpStream::connect(addr), &tok_path, "https://evil.example", Some("desktop-123")));
 
         let legacy = rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(legacy.arg, "show");

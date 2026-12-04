@@ -842,23 +842,7 @@ async fn achievements(conn: &Connection, steam_id: SteamId, app_id: AppId, langu
         // or hide their game details.
         return Err("none".into());
     }
-    let unlocked: HashMap<u32, u64> = theirs.achievements.iter().filter(|a| a.unlocked()).map(|a| (a.internal_key(), a.unlock_time() as u64)).collect();
-    let image = |file: &str| if file.is_empty() { String::new() } else { format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app_id}/{file}") };
-    Ok(schema
-        .achievements
-        .iter()
-        .filter(|a| !a.archived())
-        .map(|a| model::Achievement {
-            name: a.localized_name().to_string(),
-            description: a.localized_desc().to_string(),
-            icon: image(a.icon()),
-            icon_gray: image(a.icon_gray()),
-            hidden: a.hidden(),
-            unlocked: unlocked.contains_key(&a.internal_key()),
-            unlock_time: unlocked.get(&a.internal_key()).copied().unwrap_or(0),
-            global_percent: a.player_percent_unlocked().parse().unwrap_or(0.0),
-        })
-        .collect())
+    Ok(crate::achievement_list::build(app_id, &schema.achievements, &crate::achievement_list::by_key(&theirs)))
 }
 
 async fn favorite(web: &Web, app_id: AppId, file_id: u64, add: bool) -> Result<(), String> {

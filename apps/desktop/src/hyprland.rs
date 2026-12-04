@@ -383,6 +383,19 @@ pub fn active_window() -> Option<ActiveWindow> {
     parse_active_window(&json)
 }
 
+/// Like [`active_window`], but tells "no window has focus" (`Ok(None)`) apart
+/// from a failed or unreadable query (`Err`).
+pub fn query_active_window() -> Result<Option<ActiveWindow>, String> {
+    parse_active_window_reply(&ipc_query("j/activewindow")?)
+}
+
+fn parse_active_window_reply(json: &str) -> Result<Option<ActiveWindow>, String> {
+    if json.trim() == "{}" {
+        return Ok(None);
+    }
+    parse_active_window(json).map(Some).ok_or_else(|| "unreadable hyprland activewindow reply".to_string())
+}
+
 /// Query Hyprland for all client windows.
 pub fn clients() -> Vec<HyprWindow> {
     match ipc_query("j/clients") {
@@ -710,6 +723,12 @@ pub fn focus_game_keeping_overlay_top(
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn active_window_reply_tells_no_focus_from_failure() {
+        assert_eq!(parse_active_window_reply("{}\n"), Ok(None));
+        assert!(parse_active_window_reply("unknown request").is_err());
+    }
 
     #[test]
     fn socket_path_rejects_missing_or_unsafe_env() {

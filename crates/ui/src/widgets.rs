@@ -818,57 +818,8 @@ fn focus_ring(ui: &Ui, t: &Theme, response: &Response, rect: Rect) {
     }
 }
 
-/// The one button. `icon` is a glyph from [`crate::icons`].
-pub fn button(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, kind: Kind, size: Size) -> Response {
-    let (h, fs, pad) = match size {
-        Size::Sm => (28.0, 13.0, 12.0),
-        Size::Md => (34.0, 13.5, 16.0),
-        Size::Lg => (44.0, 15.0, 22.0),
-    };
-    let h = control_height(t, h);
-    let pad = t.native_metrics.map(|m| m.padding[1].max(m.padding[3])).unwrap_or(pad);
-    let text = match icon {
-        Some(i) if !label.is_empty() => format!("{i}  {label}"),
-        Some(i) => i.to_string(),
-        None => label.to_string(),
-    };
-    let (bg, fg, border) = match kind {
-        Kind::Primary => (t.accent, t.on_accent, Color32::TRANSPARENT),
-        Kind::Play => (t.play, Color32::WHITE, Color32::TRANSPARENT),
-        Kind::Danger => (t.danger.gamma_multiply(0.16), t.danger, Color32::TRANSPARENT),
-        Kind::Secondary => (if t.widget_style == WidgetStyle::Adwaita { t.chrome } else { t.raised }, t.text, Color32::TRANSPARENT),
-        Kind::Ghost => (Color32::TRANSPARENT, t.text_dim, Color32::TRANSPARENT),
-    };
-    let galley = ui.painter().layout_no_wrap(text, font_medium(fs), fg);
-    let w = if label.is_empty() { h } else { galley.size().x + pad * 2.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let enabled = ui.is_enabled();
-        let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && enabled, 0.12);
-        let pressed = resp.is_pointer_button_down_on();
-        let fill = match kind {
-            Kind::Ghost => mix(Color32::TRANSPARENT, t.surface_hover, hover),
-            Kind::Secondary => mix(bg, t.surface_hover, hover),
-            _ => mix(bg, mix(bg, Color32::WHITE, 0.10), hover),
-        };
-        let fill = if pressed { mix(fill, Color32::BLACK, 0.12) } else { fill };
-        let fill = if enabled { fill } else { fill.gamma_multiply(0.45) };
-        let r = t.corner_small();
-        // Flat: one fill, no drop shadow, no gloss.
-        let p = ui.painter();
-        let native = t.widget_style == WidgetStyle::Adwaita
-            && kind == Kind::Secondary
-            && crate::native_style::paint_button(ui, t.dark, rect, resp.hovered(), pressed, enabled);
-        if !native { p.rect_filled(rect, r, fill); }
-        if border != Color32::TRANSPARENT {
-            p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
-        }
-        let fg = if enabled { mix(fg, if kind == Kind::Ghost { t.text } else { fg }, hover) } else { fg.gamma_multiply(0.6) };
-        p.galley(rect.center() - galley.size() / 2.0, galley, fg);
-        focus_ring(ui, t, &resp, rect);
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
+mod button;
+pub use button::{button, wrapping_button};
 
 /// Square icon button with optional red badge.
 pub fn icon_button(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, active: bool, badge: usize) -> Response {
@@ -880,9 +831,14 @@ pub fn heart_button(ui: &mut Ui, t: &Theme, on: bool, tooltip: &str) -> Response
     icon_button(ui, t, crate::icons::HEART, tooltip, on, 0)
 }
 
+/// The allocated width of [`icon_button_sized`].
+pub fn icon_button_width(t: &Theme, size: f32) -> f32 {
+    control_height(t, size)
+}
+
 /// [`icon_button`] at another size (the header uses larger controls).
 pub fn icon_button_sized(ui: &mut Ui, t: &Theme, icon: &str, tooltip: &str, active: bool, badge: usize, size: f32) -> Response {
-    let size = control_height(t, size);
+    let size = icon_button_width(t, size);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let enabled = ui.is_enabled();
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && enabled, 0.12);
@@ -983,9 +939,8 @@ fn menu_row_impl(ui: &mut Ui, t: &Theme, icon: &str, label: &str, tint: Option<C
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub fn nav_tab(ui: &mut Ui, t: &Theme, label: &str, selected: bool, height: f32) -> Response {
-    nav_tab_icon(ui, t, None, label, selected, height)
-}
+mod nav_tab;
+pub use nav_tab::{nav_tab, nav_tab_fitting, nav_tab_icon};
 
 /// Fill of an active control: the accent at low strength over the chrome.
 pub fn active_fill(t: &Theme) -> Color32 {
@@ -994,34 +949,6 @@ pub fn active_fill(t: &Theme) -> Color32 {
     } else {
         mix(t.chrome, t.accent, 0.15)
     }
-}
-
-/// Navigation button: a 32 px filled tab with an optional icon, centered in
-/// a row `height` tall. The open page gets an accent-tinted fill and accent
-/// text, the others the neutral control fill.
-pub fn nav_tab_icon(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, selected: bool, height: f32) -> Response {
-    // Laid out without a color, so the state color below applies.
-    let fs = if height >= 48.0 { 13.5 } else { 13.0 };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font_medium(fs), Color32::PLACEHOLDER);
-    let icon_w = if icon.is_some() { 22.0 } else { 0.0 };
-    let w = galley.size().x + 24.0 + icon_w;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
-    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-    let sel = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.15);
-    let pill = Rect::from_center_size(rect.center(), vec2(w, height.min(CONTROL_LG)));
-    let fill = mix(mix(t.raised, t.surface_hover, hover), active_fill(t), sel);
-    let selected_color = if t.widget_style == WidgetStyle::Adwaita { t.text } else { t.accent_text() };
-    let color = mix(mix(t.text_dim, t.text, hover), selected_color, sel);
-    let p = ui.painter();
-    p.rect_filled(pill, t.corner_small(), fill);
-    let mut x = pill.left() + 12.0;
-    if let Some(i) = icon {
-        p.text(pos2(x + 7.0, pill.center().y), Align2::CENTER_CENTER, i, font(15.0), color);
-        x += icon_w;
-    }
-    p.galley(pos2(x, pill.center().y - galley.size().y / 2.0), galley, color);
-    focus_ring(ui, t, &resp, pill);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Rounded filter chip.
@@ -1047,10 +974,12 @@ pub fn chip_width(ui: &Ui, label: &str) -> f32 {
 }
 
 fn chip_impl(ui: &mut Ui, t: &Theme, label: &str, tint: Option<Color32>, selected: bool, width: Option<f32>) -> Response {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font_medium(13.0), Color32::PLACEHOLDER);
     let dot = if tint.is_some() { 14.0 } else { 0.0 };
-    let natural = galley.size().x + 24.0 + dot;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width.map_or(natural, |w| w.max(natural)), control_height(t, 28.0)), Sense::click());
+    let padding = 24.0 + dot;
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_medium(13.0), Color32::PLACEHOLDER);
+    let natural = galley.size().x + padding;
+    let height = control_height(t, 28.0).max(galley.size().y + ui.spacing().button_padding.y * 2.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.map_or(natural, |w| w.max(natural)), height), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
     let p = ui.painter();
     let r = t.corner_small();
@@ -1089,7 +1018,8 @@ pub fn toggle_chip(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) -> Respon
 /// Small non-interactive label pill.
 pub fn pill(ui: &mut Ui, text_: &str, fg: Color32, bg: Color32) {
     let galley = ui.painter().layout_no_wrap(text_.to_string(), font_semibold(11.0), fg);
-    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 20.0), Sense::hover());
+    let height = 20.0_f32.max(galley.size().y + ui.spacing().button_padding.y * 2.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, height), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
 }
@@ -1097,25 +1027,37 @@ pub fn pill(ui: &mut Ui, text_: &str, fg: Color32, bg: Color32) {
 /// Segmented control: side-by-side buttons, the chosen one accent-tinted
 /// (like NEVKO's Friends / Chats switch). Returns true if the selection changed.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, t: &Theme, value: &mut T, options: &[(T, &str)]) -> bool {
-    let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for (opt, label) in options {
-            let on = *value == *opt;
-            let galley = ui.painter().layout_no_wrap(label.to_string(), font_medium(13.0), Color32::PLACEHOLDER);
-            let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, control_height(t, 30.0)), Sense::click());
-            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
-            let fill = if on { active_fill(t) } else { mix(t.raised, t.surface_hover, hover) };
-            ui.painter().rect_filled(rect, t.corner_small(), fill);
-            let c = if on { if t.widget_style == WidgetStyle::Adwaita { t.text } else { t.accent_text() } } else { mix(t.text_dim, t.text, hover) };
-            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, c);
-            focus_ring(ui, t, &resp, rect);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
-                *value = *opt;
-                changed = true;
-            }
+        segmented_buttons(ui, t, value, options)
+    })
+    .inner
+}
+
+/// Add the segments individually to the current layout.
+pub fn segmented_buttons<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    t: &Theme,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    for (opt, label) in options {
+        let on = *value == *opt;
+        let galley = ui.painter().layout_no_wrap(label.to_string(), font_medium(13.0), Color32::PLACEHOLDER);
+        let height = control_height(t, 30.0).max(galley.size().y + ui.spacing().button_padding.y * 2.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, height), Sense::click());
+        let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
+        let fill = if on { active_fill(t) } else { mix(t.raised, t.surface_hover, hover) };
+        ui.painter().rect_filled(rect, t.corner_small(), fill);
+        let c = if on { if t.widget_style == WidgetStyle::Adwaita { t.text } else { t.accent_text() } } else { mix(t.text_dim, t.text, hover) };
+        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, c);
+        focus_ring(ui, t, &resp, rect);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+            *value = *opt;
+            changed = true;
         }
-    });
+    }
     changed
 }
 
@@ -1286,12 +1228,15 @@ pub fn price_tag(ui: &mut Ui, t: &Theme, label: &str, original: Option<&str>, di
     }
 }
 
+mod reflow_columns;
+pub use reflow_columns::{Column, ReflowColumns, flow_group};
+
 // ---------- layout helpers ----------
 
 /// A centered column at most `max` wide with at least `pad` on each side.
 pub fn centered<R>(ui: &mut Ui, max: f32, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     let avail = ui.available_width();
-    let width = (avail - pad * 2.0).min(max).max(100.0);
+    let width = (avail - pad * 2.0).clamp(0.0, max);
     let left = ((avail - width) / 2.0).max(0.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -1318,7 +1263,7 @@ pub fn page_title(ui: &mut Ui, t: &Theme, title: &str, subtitle: Option<&str>) {
 pub fn section(ui: &mut Ui, t: &Theme, title: &str, action: Option<&str>) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
-        ui.label(text_bold(title, 18.0, t.text));
+        ui.add(egui::Label::new(text_bold(title, 18.0, t.text)).wrap());
         if let Some(a) = action {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let r = ui.add(egui::Label::new(text_medium(a, 13.0, t.text_dim)).sense(Sense::click()));
@@ -1394,6 +1339,10 @@ pub fn progress(ui: &mut Ui, t: &Theme, value: f32, width: f32) {
     // Never negative: egui aborts the whole app on a negative size.
     let width = width.max(0.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+    paint_progress(ui, t, value, rect);
+}
+
+pub fn paint_progress(ui: &Ui, t: &Theme, value: f32, rect: Rect) {
     ui.painter().rect_filled(rect, CornerRadius::same(3), t.raised);
     let fill = Rect::from_min_size(rect.min, vec2(rect.width() * value.clamp(0.0, 1.0), rect.height()));
     ui.painter().rect_filled(fill, CornerRadius::same(3), t.accent);

@@ -852,8 +852,12 @@ impl CommunityHome {
             }
             return;
         }
-        if let Some(c) = post::masonry(ui, t, state, &posts, "friends", true) {
+        let mut friend_actions = Vec::new();
+        if let Some(c) = post::masonry(ui, t, state, &posts, "friends", true, &mut friend_actions) {
             self.open(ctx, c);
+        }
+        for action in friend_actions {
+            ctx.act(action);
         }
         if loading {
             w::loading(ui, t, t!("Loading…"));
@@ -1091,8 +1095,12 @@ impl CommunityHome {
             }
             return;
         }
-        if let Some(c) = post::masonry(ui, t, state, &posts, "explore", true) {
+        let mut friend_actions = Vec::new();
+        if let Some(c) = post::masonry(ui, t, state, &posts, "explore", true, &mut friend_actions) {
             self.open(ctx, c);
+        }
+        for action in friend_actions {
+            ctx.act(action);
         }
         if loading {
             w::loading(ui, t, t!("Loading…"));
@@ -1167,8 +1175,12 @@ impl CommunityHome {
             return;
         }
         let refs: Vec<&Post> = news.iter().take(40).collect();
-        if let Some(c) = post::masonry(ui, t, state, &refs, "developers", true) {
+        let mut friend_actions = Vec::new();
+        if let Some(c) = post::masonry(ui, t, state, &refs, "developers", true, &mut friend_actions) {
             self.open(ctx, c);
+        }
+        for action in friend_actions {
+            ctx.act(action);
         }
         if loading {
             w::loading(ui, t, t!("Loading…"));

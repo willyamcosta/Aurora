@@ -749,18 +749,7 @@ pub fn spawn(rt: &tokio::runtime::Handle, local: &local::LocalState, sink: clien
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         while let Some(cmd) = rx.recv().await {
             match cmd {
-                Command::SendMessage { to, text } => {
-                    let parsed = model::chat::parse_message(&text);
-                    sink(Event::Message(ChatMessage {
-                        friend: to,
-                        from: me,
-                        text: parsed.text,
-                        time: now(),
-                        invite: parsed.invite,
-                        group_invite: parsed.group_invite,
-                        media: parsed.media,
-                    }));
-                }
+                Command::SendMessage { to, text } => sink(Event::Message(model::chat::own_message(me, to, &text, now()))),
                 Command::SendChatAttachment { .. } => {
                     sink(Event::ChatAttachmentFailed("Attachments require a Steam connection.".into()));
                 }

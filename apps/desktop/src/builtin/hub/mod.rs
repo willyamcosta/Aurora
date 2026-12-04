@@ -483,16 +483,26 @@ impl HubView {
         w::fade_down(ui, banner, t.bg, 0.0);
         let pad = if io.overlay { 12.0 } else { 32.0 };
         let cap_h = if io.overlay { 44.0 } else { 62.0 };
-        let cap = Rect::from_min_size(egui::pos2(banner.left() + pad, banner.bottom() - cap_h - 12.0), vec2(cap_h * 460.0 / 215.0, cap_h));
-        w::image_or_title(ui, t, cap, &art::header(app), &name, CornerRadius::same(4));
-        let x = cap.right() + 14.0;
-        ui.painter().text(egui::pos2(x, cap.top() + 4.0), Align2::LEFT_TOP, &name, w::font_bold(if io.overlay { 18.0 } else { 26.0 }), Color32::WHITE);
-        ui.painter().text(egui::pos2(x, cap.bottom()), Align2::LEFT_BOTTOM, t!("Community hub"), w::font_medium(13.0), t.text_dim);
-        // Store page and Workshop on the right, like Steam's hub header.
-        let right = Rect::from_min_max(egui::pos2(banner.right() - 360.0, cap.top()), egui::pos2(banner.right() - pad, cap.bottom()));
-        let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)));
-        if w::button(&mut r, t, Some(icons::STOREFRONT), t!("Store page"), w::Kind::Secondary, w::Size::Sm).clicked() {
-            io.go(View::Page("store".into(), Some(format!("app:{app}"))));
+        let bounds = Rect::from_min_max(
+            egui::pos2(banner.left() + pad, banner.bottom() - cap_h - 12.0),
+            banner.right_bottom() - vec2(pad, 0.0),
+        );
+        let mut heading = ui.new_child(
+            egui::UiBuilder::new().max_rect(bounds).layout(Layout::top_down(Align::Min)),
+        );
+        heading.horizontal_wrapped(|ui| {
+            let (cap, _) = ui.allocate_exact_size(vec2(cap_h * 460.0 / 215.0, cap_h), Sense::hover());
+            w::image_or_title(ui, t, cap, &art::header(app), &name, CornerRadius::same(4));
+            ui.vertical(|ui| {
+                ui.label(w::text_bold(&name, if io.overlay { 18.0 } else { 26.0 }, Color32::WHITE));
+                ui.label(w::text(t!("Community hub"), 13.0, t.text_dim));
+            });
+            if w::button(ui, t, Some(icons::STOREFRONT), t!("Store page"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                io.go(View::Page("store".into(), Some(format!("app:{app}"))));
+            }
+        });
+        if heading.min_rect().bottom() > banner.bottom() {
+            ui.advance_cursor_after_rect(heading.min_rect());
         }
         ui.add_space(6.0);
         // Tabs.
@@ -602,7 +612,9 @@ fn author(ui: &mut Ui, t: &Theme, io: &mut Io, id: SteamId, fallback: &str, size
         w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), size, None);
         ui.label(w::text_semibold(if name.is_empty() { "…".to_string() } else { name }, (size * 0.5).clamp(11.5, 14.0), t.text));
     });
-    if id != 0 && r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("View profile")).clicked() {
+    let response = r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("View profile"));
+    crate::friend_game::context_menu(&response, t, io.state, &p, &mut io.actions);
+    if id != 0 && response.clicked() {
         io.go(View::Page("profile".into(), Some(id.to_string())));
     }
 }

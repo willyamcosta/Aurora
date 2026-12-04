@@ -41,6 +41,10 @@ pub struct Price {
     pub final_: Option<u64>,
     pub discount: u8,
     pub currency: String,
+    /// Steam's own text for `final_`/`initial`, for answers that give no
+    /// currency code (`IStoreBrowseService`).
+    pub formatted_final: Option<String>,
+    pub formatted_initial: Option<String>,
 }
 
 impl Price {
@@ -48,14 +52,27 @@ impl Price {
     pub fn format(cents: u64, currency: &str) -> String {
         model::format_price(cents as i64, currency)
     }
+    /// Empty when the price is unknown: no text from Steam and no currency
+    /// to write the amount in (`format_price` would guess `$`).
     pub fn label(&self) -> String {
+        if let Some(text) = self.formatted_final.as_ref().filter(|s| !s.is_empty()) {
+            return text.clone();
+        }
         match self.final_ {
-            Some(0) | None => "Free".into(),
-            Some(c) => Self::format(c, &self.currency),
+            Some(0) => "Free".into(),
+            Some(c) => self.in_currency(c).unwrap_or_default(),
+            None => String::new(),
         }
     }
     pub fn original_label(&self) -> Option<String> {
-        (self.discount > 0).then(|| self.initial.map(|c| Self::format(c, &self.currency))).flatten()
+        if self.discount == 0 {
+            return None;
+        }
+        let text = self.formatted_initial.clone().filter(|s| !s.is_empty());
+        text.or_else(|| self.in_currency(self.initial?))
+    }
+    fn in_currency(&self, cents: u64) -> Option<String> {
+        (!self.currency.is_empty()).then(|| Self::format(cents, &self.currency))
     }
 }
 
@@ -107,7 +124,8 @@ pub struct Details {
     pub website: Option<String>,
     /// Steam content descriptor ids (1 = some nudity, 2 = violence/gore,
     /// 3 = adult-only sexual content, 4 = frequent nudity, 5 = mature).
-    pub content_descriptors: Vec<u32>,
+    /// `None` when Steam didn't say: not the same as a game with none.
+    pub content_descriptors: Option<Vec<u32>>,
     pub content_notes: Option<String>,
     /// Package to add to the cart (the default purchase option).
     pub package_id: Option<u32>,
@@ -264,27 +282,7 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(resp
-            .items
-            .into_iter()
-            .filter(|i| i.kind == "app")
-            .map(|i| Item {
-                app_id: i.id,
-                header: model::art::header(i.id),
-                large: None,
-                name: i.name,
-                windows: i.platforms.windows,
-                price: i
-                    .price
-                    .map(|p| Price {
-                        discount: discount(p.initial, p.final_),
-                        initial: Some(p.initial),
-                        final_: Some(p.final_),
-                        currency: p.currency,
-                    })
-                    .unwrap_or_default(),
-            })
-            .collect())
+        Ok(resp.items.into_iter().filter(|i| i.kind == "app").map(Item::from).collect())
     }
 
     pub async fn details(&self, id: AppId) -> Result<Details> {
@@ -328,6 +326,7 @@ impl StoreClient {
                 final_: Some(p.final_),
                 discount: p.discount_percent,
                 currency: p.currency,
+                ..Default::default()
             }),
             screenshots: d
                 .screenshots
@@ -341,7 +340,7 @@ impl StoreClient {
             platforms: d.platforms.map(|p| (p.windows, p.mac, p.linux)).unwrap_or((true, false, false)),
             languages: html::text(&d.supported_languages),
             website: d.website.and_then(|w| html::valid_http_url(&w)),
-            content_descriptors: d.content_descriptors.as_ref().map(|c| c.ids.clone()).unwrap_or_default(),
+            content_descriptors: descriptor_ids(d.content_descriptors.as_ref()),
             content_notes: d.content_descriptors.and_then(|c| c.notes).filter(|n| !n.is_empty()),
             package_id: d
                 .package_groups
@@ -432,6 +431,7 @@ impl From<RawItem> for Item {
                 final_: i.final_price,
                 discount: i.discount_percent,
                 currency: i.currency,
+                ..Default::default()
             },
         }
     }
@@ -452,6 +452,30 @@ struct RawSearchItem {
     price: Option<RawSearchPrice>,
     #[serde(default)]
     platforms: RawPlatforms,
+}
+
+impl From<RawSearchItem> for Item {
+    fn from(i: RawSearchItem) -> Self {
+        Item {
+            app_id: i.id,
+            header: model::art::header(i.id),
+            large: None,
+            name: i.name,
+            windows: i.platforms.windows,
+            // No price is not "free": storesearch also leaves it out for paid
+            // games and has no is_free, so that price stays unknown.
+            price: i
+                .price
+                .map(|p| Price {
+                    discount: discount(p.initial, p.final_),
+                    initial: Some(p.initial),
+                    final_: Some(p.final_),
+                    currency: p.currency,
+                    ..Default::default()
+                })
+                .unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -537,9 +561,13 @@ struct RawSub {
 
 #[derive(Deserialize)]
 struct RawDescriptors {
-    #[serde(default)]
-    ids: Vec<u32>,
+    ids: Option<Vec<u32>>,
     notes: Option<String>,
+}
+
+/// The descriptor ids Steam gave, or `None` if it gave none at all.
+fn descriptor_ids(raw: Option<&RawDescriptors>) -> Option<Vec<u32>> {
+    raw?.ids.clone()
 }
 
 #[derive(Deserialize)]
@@ -581,6 +609,36 @@ struct RawRecs {
 
 #[cfg(test)]
 mod tests {
+    fn search_item(item: serde_json::Value) -> super::Item {
+        super::Item::from(serde_json::from_value::<super::RawSearchItem>(item).unwrap())
+    }
+
+    // storesearch leaves `price` out for paid games too (e.g. appid 320,
+    // `is_free: false` in appdetails), and has no field saying "free".
+    #[test]
+    fn search_without_price_is_unknown() {
+        let item = search_item(serde_json::json!({ "type": "app", "id": 320, "name": "Game" }));
+        assert_eq!(item.price.final_, None);
+        assert_eq!(item.price.label(), "");
+    }
+
+    #[test]
+    fn search_price_uses_its_currency() {
+        let price = serde_json::json!({ "currency": "BRL", "initial": 9996, "final": 7497 });
+        let item = search_item(serde_json::json!({ "type": "app", "id": 10, "name": "Game", "price": price }));
+        assert_eq!(item.price.label(), "R$ 74,97");
+        assert_eq!(item.price.original_label().as_deref(), Some("R$ 99,96"));
+    }
+
+    #[test]
+    fn missing_content_descriptors_are_not_taken_for_none() {
+        let parse = |json: &str| super::descriptor_ids(serde_json::from_str::<Option<super::RawDescriptors>>(json).unwrap().as_ref());
+        assert_eq!(parse(r#"{"ids":[1,5],"notes":"Blood"}"#), Some(vec![1, 5]));
+        assert_eq!(parse(r#"{"ids":[],"notes":null}"#), Some(vec![]));
+        assert_eq!(parse(r#"{"notes":null}"#), None);
+        assert_eq!(parse("null"), None);
+    }
+
     #[test]
     fn discount_math() {
         assert_eq!(super::discount(2000, 1000), 50);
