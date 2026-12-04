@@ -3,7 +3,7 @@
 //! unavailable, compatible games can still use Aurora's steamclient or start
 //! without Steam features.
 
-use model::{AppId, OwnedApp};
+use model::{AppId, LaunchOption, OwnedApp};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
@@ -287,8 +287,18 @@ fn safe_install_rel(install_dir: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 fn executable(app: &OwnedApp, install_dir: &Path) -> Option<PathBuf> {
-    let opt = app.launch.iter().find(|o| o.runs_on_this_os() && !o.executable.is_empty())?;
+    let opt = crate::launch_entry::pick(app, LaunchOption::runs_on_this_os, crate::launch_entry::wanted(app.app_id))?;
     safe_install_rel(install_dir, &opt.executable)
+}
+
+/// The launch options a player can choose among for this game, as indices
+/// into its launch options: more than one means Play asks, unless one is
+/// selected (Steam's "Selected Launch Option").
+pub fn launch_choices(app: &OwnedApp, install_dir: &Path) -> Vec<usize> {
+    #[cfg(not(windows))]
+    return linux::launch_choices(app, install_dir);
+    #[allow(unreachable_code)]
+    crate::launch_entry::offered(app, LaunchOption::runs_on_this_os)
 }
 
 /// What [`LaunchMode::OfficialSteam`] names for DRM-wrapped games.
@@ -413,15 +423,24 @@ pub struct LaunchArgs {
     /// Per-game Steam Input override (`0` = default, `1` = enable, `2` = disable).
     #[serde(default)]
     pub controller: u8,
+    /// The launch option picked when Play asked (index into the game's
+    /// launch options); `None` starts the selected one.
+    #[serde(default)]
+    pub entry: Option<usize>,
 }
 
 impl LaunchArgs {
     pub fn user(user: impl Into<String>) -> Self {
-        Self { user: user.into(), connect: String::new(), controller: 0 }
+        Self { user: user.into(), ..Self::default() }
     }
 
     pub fn connect(connect: impl Into<String>) -> Self {
-        Self { user: String::new(), connect: connect.into(), controller: 0 }
+        Self { connect: connect.into(), ..Self::default() }
+    }
+
+    pub fn with_entry(mut self, entry: usize) -> Self {
+        self.entry = Some(entry);
+        self
     }
 
     pub fn with_controller(mut self, controller: u8) -> Self {
@@ -640,10 +659,7 @@ fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[St
         return Ok(cmd);
     }
     #[allow(unreachable_code)]
-    let opt = app
-        .launch
-        .iter()
-        .find(|o| o.runs_on_this_os() && !o.executable.is_empty())
+    let opt = crate::launch_entry::pick(app, LaunchOption::runs_on_this_os, crate::launch_entry::wanted(app.app_id))
         .ok_or_else(|| format!("{} has no launch option for this OS", app.name))?;
 
     let exe = safe_install_rel(install_dir, &opt.executable)
@@ -853,19 +869,16 @@ fn post_exit_grace(initial_lifetime: Duration, descendant_lifetime: Option<Durat
 /// is empty, since a launcher can spawn the game before job assignment.
 #[cfg(test)]
 pub fn wait_in_dir(app_id: AppId, install_dir: &Path, child: Child) -> AppId {
-    wait_in_dir_cancellable(app_id, install_dir, child, None)
+    wait_in_dir_cancellable(install_dir, child, None);
+    app_id
 }
 
-pub(crate) fn wait_in_dir_cancellable(
-    app_id: AppId,
-    install_dir: &Path,
-    mut child: Child,
-    stop: Option<&std::sync::atomic::AtomicBool>,
-) -> AppId {
+pub(crate) fn wait_in_dir_cancellable(install_dir: &Path, mut child: Child, stop: Option<&std::sync::atomic::AtomicBool>) -> GameExit {
     #[cfg(windows)]
     let job = win::JobGuard::attach(&child);
     let started = Instant::now();
-    wait_all_inner(&mut child, started, stop);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let (status, mut ended) = wait_all_inner(&mut child, started, stop);
     #[cfg(windows)]
     {
         let initial_lifetime = started.elapsed();
@@ -902,10 +915,11 @@ pub(crate) fn wait_in_dir_cancellable(
             };
             std::thread::sleep(poll_delay);
         }
+        ended = empty_since.unwrap_or_else(Instant::now);
     }
     #[cfg(not(windows))]
     let _ = install_dir;
-    app_id
+    GameExit { status, lifetime: ended.duration_since(started), stopped: stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) }
 }
 
 /// Wait for a game: its first process, then (Linux) everything it started
@@ -917,10 +931,12 @@ pub fn wait_all(child: &mut Child) {
     wait_all_inner(child, Instant::now(), None);
 }
 
-fn wait_all_inner(child: &mut Child, started: Instant, stop: Option<&std::sync::atomic::AtomicBool>) {
-    let _ = child.wait();
+/// The first process's exit status, and when the last of the game's processes
+/// was seen running (not counting the grace spent making sure).
+fn wait_all_inner(child: &mut Child, started: Instant, stop: Option<&std::sync::atomic::AtomicBool>) -> (Option<std::process::ExitStatus>, Instant) {
+    let status = child.wait().ok();
     #[cfg(not(windows))]
-    {
+    let ended = {
         // A launcher handing over can leave its group empty for a moment
         // (dowser: none for ~0.1 s, then the Paradox Launcher), so the game
         // only counts as closed once the group stays empty for the adaptive grace.
@@ -957,9 +973,45 @@ fn wait_all_inner(child: &mut Child, started: Instant, stop: Option<&std::sync::
             };
             std::thread::sleep(poll_delay);
         }
-    }
+        empty_since.unwrap_or_else(Instant::now)
+    };
     #[cfg(windows)]
-    let _ = (started, stop);
+    let ended = {
+        let _ = (started, stop);
+        Instant::now()
+    };
+    (status, ended)
+}
+
+/// How a game we waited on ended: its first process's exit status, how long
+/// it and everything it started ran, and whether the player stopped it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GameExit {
+    pub(crate) status: Option<std::process::ExitStatus>,
+    pub(crate) lifetime: Duration,
+    pub(crate) stopped: bool,
+}
+
+impl GameExit {
+    /// The error to show when the game failed right after starting, which
+    /// would otherwise look like the player quitting.
+    pub(crate) fn launch_failure(&self, name: &str) -> Option<String> {
+        // Long enough for Proton or a launcher to fail, well short of play.
+        const EARLY: Duration = Duration::from_secs(10);
+        let status = self.status.filter(|s| !s.success())?;
+        if self.stopped || self.lifetime >= EARLY {
+            return None;
+        }
+        Some(format!("{name} closed right after starting ({})", describe_exit(status)))
+    }
+}
+
+fn describe_exit(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return format!("killed by signal {signal}");
+    }
+    status.code().map_or_else(|| status.to_string(), |code| format!("exit code {code}"))
 }
 
 /// Any live (not zombie) process in process group `pgid`?
@@ -1510,8 +1562,8 @@ pub fn run_through_host(
     overlay: Option<(u16, &str)>,
     ignore_physical_pads: bool,
     started: impl FnOnce(),
-) -> Result<(), String> {
-    run_through_host_cancellable(app, install_dir, args, account, token, steam_id, model::PersonaState::Online, overlay, ignore_physical_pads, None, started, |_| {})
+) -> Result<Option<String>, String> {
+    run_through_host_cancellable(app, install_dir, args, account, token, steam_id, model::PersonaState::Online, overlay, None, ignore_physical_pads, None, started, |_| {})
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1524,11 +1576,12 @@ pub(crate) fn run_through_host_cancellable(
     steam_id: u64,
     persona: model::PersonaState,
     overlay: Option<(u16, &str)>,
+    host_ipc: Option<&str>,
     ignore_physical_pads: bool,
     stop: Option<&std::sync::atomic::AtomicBool>,
     started: impl FnOnce(),
     profile: impl FnMut(u64) + Send + 'static,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use std::io::{BufRead, BufReader, Write};
     use std::sync::mpsc;
 
@@ -1615,7 +1668,7 @@ pub(crate) fn run_through_host_cancellable(
         drop(stdin);
         let _ = host.kill();
         let _ = host.wait();
-        return Ok(());
+        return Ok(None);
     }
     if !ready {
         let _ = host.kill();
@@ -1647,7 +1700,7 @@ pub(crate) fn run_through_host_cancellable(
         Some(mask) => tracing::info!("controllers: headless launch, native XInput slot mask {mask:#06b} (bit 0 = player 1)"),
         None => tracing::warn!("controllers: headless launch, XInputGetState unavailable"),
     }
-    let game = spawn_for_host(app, install_dir, &args.user, &connect, account, overlay, ignore_physical_pads);
+    let game = spawn_for_host(app, install_dir, &args.user, &connect, account, overlay, host_ipc, ignore_physical_pads);
     let child = match game {
         Ok(c) => c,
         Err(e) => {
@@ -1657,7 +1710,7 @@ pub(crate) fn run_through_host_cancellable(
         }
     };
     started();
-    wait_in_dir_cancellable(app.app_id, install_dir, child, stop);
+    let exit = wait_in_dir_cancellable(install_dir, child, stop);
 
     // Game closed: drop the pipe so the host signs out and exits, and reap it
     // asynchronously so the launcher's Play/Stop state updates right away.
@@ -1679,7 +1732,7 @@ pub(crate) fn run_through_host_cancellable(
         // Fallback if thread creation fails: clean up synchronously (rare).
         tracing::warn!("couldn't spawn steamhost-reap thread");
     }
-    Ok(())
+    Ok(exit.launch_failure(&app.name))
 }
 
 /// The game launch for the headless-host path: the normal command (Proton on
@@ -1692,6 +1745,7 @@ fn spawn_for_host(
     connect: &[String],
     account: &str,
     overlay: Option<(u16, &str)>,
+    host_ipc: Option<&str>,
     ignore_physical_pads: bool,
 ) -> Result<Child, String> {
     let opts = UserOptions::parse(user_args);
@@ -1707,10 +1761,10 @@ fn spawn_for_host(
     #[cfg(target_os = "linux")]
     {
         apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
-        apply_html_shim_env(&mut cmd, app, install_dir);
+        apply_html_shim_env(&mut cmd, app, install_dir, host_ipc);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = overlay;
+    let _ = (overlay, host_ipc);
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.name))
 }
 
@@ -1858,25 +1912,36 @@ fn apply_html_shim_env_with(cmd: &mut Command, lib: &Path) {
             cmd.env("PRESSURE_VESSEL_FILESYSTEMS_RO", pv_ro);
         }
     }
-    tracing::info!("enabling headless ISteamHTMLSurface shim ({})", canon_lib.display());
+    tracing::info!("enabling headless Steam shim ({})", canon_lib.display());
+}
+
+/// Whether the headless shim goes into a game on Valve's engine: it completes
+/// HTML surface browsers for games that use one, and brings the game's overlay
+/// requests ("open profile", "invite friends") to Aurora's overlay.
+#[cfg(any(target_os = "linux", test))]
+fn wants_headless_shim(setting: Option<&str>, wants_overlay_requests: bool, uses_html: impl FnOnce() -> bool) -> bool {
+    match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => wants_overlay_requests || uses_html(),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn apply_html_shim_env(cmd: &mut Command, app: &OwnedApp, install_dir: &Path) {
-    match std::env::var("AURORA_HTML_SHIM").as_deref() {
-        Ok("0") => return,
-        Ok("1") => {}
-        _ => {
-            if !launch_exe(app, install_dir).is_some_and(|exe| uses_steam_html_surface(&exe)) {
-                return;
-            }
-        }
+fn apply_html_shim_env(cmd: &mut Command, app: &OwnedApp, install_dir: &Path, host_ipc: Option<&str>) {
+    let setting = std::env::var("AURORA_HTML_SHIM").ok();
+    let uses_html = || launch_exe(app, install_dir).is_some_and(|exe| uses_steam_html_surface(&exe));
+    if !wants_headless_shim(setting.as_deref(), host_ipc.is_some(), uses_html) {
+        return;
     }
     let Some(lib) = html_shim_lib() else {
-        tracing::warn!("headless ISteamHTMLSurface shim unavailable: libaurora_htmlsurface.so not found beside aurora executable");
+        tracing::warn!("headless Steam shim unavailable: libaurora_htmlsurface.so not found beside aurora executable");
         return;
     };
     apply_html_shim_env_with(cmd, &lib);
+    if let Some(ipc) = host_ipc {
+        cmd.env("AURORA_HOST_IPC", ipc);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2030,8 +2095,12 @@ impl HostPidFile {
     }
 
     fn write(path: PathBuf, pid: u32) -> Option<HostPidFile> {
+        // No ~/.steam: steam_api has no steamclient to load from there
+        // either, so a pid file alone wouldn't help; don't leave a stray dir.
+        if !path.parent()?.is_dir() {
+            return None;
+        }
         let saved = std::fs::read_to_string(&path).ok();
-        let _ = std::fs::create_dir_all(path.parent()?);
         let ours = format!("{pid}\n");
         if let Err(e) = std::fs::write(&path, &ours) {
             tracing::warn!("couldn't write {}: {e}", path.display());
@@ -2672,17 +2741,32 @@ mod linux {
         o.executable.to_lowercase().ends_with(".exe") || o.executable.to_lowercase().ends_with(".bat")
     }
 
-    /// The Linux and the Windows launch options, if the game has them.
+    fn in_linux_build(o: &LaunchOption) -> bool {
+        o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o))
+    }
+
+    fn in_windows_build(o: &LaunchOption) -> bool {
+        o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o))
+    }
+
+    /// The Linux and the Windows launch options, if the game has them: the
+    /// one the player chose (see [`crate::launch_entry`]), else the first.
     fn builds(app: &OwnedApp) -> (Option<&LaunchOption>, Option<&LaunchOption>) {
-        let usable = |o: &&LaunchOption| !o.executable.is_empty();
-        let native = app.launch.iter().filter(usable).find(|o| o.os_list.split(',').any(|x| x.trim() == "linux") || (o.os_list.is_empty() && !is_windows_exe(o)));
-        let windows = app
-            .launch
-            .iter()
-            .filter(usable)
-            .find(|o| o.os_list.split(',').any(|x| x.trim() == "windows") || (o.os_list.is_empty() && is_windows_exe(o)))
-            .or_else(|| app.launch.iter().filter(usable).find(|o| o.os_list.is_empty()));
+        let wanted = crate::launch_entry::wanted(app.app_id);
+        let native = crate::launch_entry::pick(app, in_linux_build, wanted);
+        let windows = crate::launch_entry::pick(app, in_windows_build, wanted)
+            .or_else(|| app.launch.iter().filter(|o| !o.executable.is_empty()).find(|o| o.os_list.is_empty()));
         (native, windows)
+    }
+
+    /// The options Play can choose among for the build that runs (Linux, or
+    /// Windows with Proton), as indices into the game's launch options.
+    pub fn launch_choices(app: &OwnedApp, install_dir: &Path) -> Vec<usize> {
+        match plan(app, install_dir) {
+            Ok(p) if p.uses_proton() => crate::launch_entry::offered(app, in_windows_build),
+            Ok(_) => crate::launch_entry::offered(app, in_linux_build),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// For the Compatibility menu: `None` if no Linux build is installed,
@@ -3340,11 +3424,36 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sir-crab-{}", std::process::id())).join("steamapps").join("common").join("Crab Game");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Crab Game.exe"), b"MZ").unwrap();
-        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: os.into() };
+        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), beta_key: String::new(), os_list: os.into() };
         let app = OwnedApp { app_id: 4_000_000_001, name: "Crab".into(), launch: vec![opt("Crab Game.exe", "windows"), opt("Crab Game.x86_64", "linux")], ..Default::default() };
         let plan = super::linux::plan(&app, &dir).expect("a plan");
         assert!(plan.uses_proton(), "{}", plan.describe());
         let _ = std::fs::remove_dir_all(dir.ancestors().nth(3).unwrap());
+    }
+
+    /// A game with one launch option per renderer: Play offers them all and
+    /// starts the one picked for this run, else the selected one, else the first.
+    #[cfg(not(windows))]
+    #[test]
+    fn play_starts_the_launch_option_the_player_chose() {
+        let dir = std::env::temp_dir().join(format!("sir-renderers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("game.sh"), b"#!/bin/sh\n").unwrap();
+        let option = |args: &str| model::LaunchOption { executable: "game.sh".into(), arguments: args.into(), os_list: "linux".into(), ..Default::default() };
+        let app = OwnedApp { app_id: 4_000_000_003, name: "Renderers".into(), launch: vec![option("--vulkan"), option("--opengl")], ..Default::default() };
+        let starts = |flag: &str| {
+            let cmd = super::linux::plan(&app, &dir).expect("a plan").command(&app, &dir);
+            cmd.get_args().any(|a| a == flag)
+        };
+        assert_eq!(super::launch_choices(&app, &dir), vec![0, 1]);
+        assert!(starts("--vulkan"));
+        crate::launch_entry::set_selected_launch(app.app_id, Some(1));
+        assert!(starts("--opengl"));
+        crate::launch_entry::start_run_with(app.app_id, Some(0));
+        assert!(starts("--vulkan"));
+        crate::launch_entry::start_run_with(app.app_id, None);
+        crate::launch_entry::set_selected_launch(app.app_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A game with both builds on disk (like BeamNG.drive): native unless
@@ -3357,7 +3466,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("BinLinux")).unwrap();
         std::fs::write(dir.join("Game.exe"), b"MZ").unwrap();
         std::fs::write(dir.join("BinLinux/Game.x64"), b"").unwrap();
-        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: os.into() };
+        let opt = |exe: &str, os: &str| model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), beta_key: String::new(), os_list: os.into() };
         // An app id no real Steam config maps a tool to.
         let app = OwnedApp { app_id: 4_000_000_123, name: "Both".into(), launch: vec![opt("Game.exe", "windows"), opt("BinLinux/Game.x64", "linux")], ..Default::default() };
         let runs_native = || linux::plan(&app, &dir).is_ok_and(|p| !p.uses_proton());
@@ -3385,7 +3494,7 @@ mod tests {
             app_id: 4_000_000_221,
             launch: vec![model::LaunchOption {
                 executable: executable.into(),
-                os_list: os.into(),
+                beta_key: String::new(), os_list: os.into(),
                 arguments: String::new(),
                 working_dir: String::new(),
                 description: String::new(),
@@ -3457,6 +3566,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn the_headless_shim_also_carries_overlay_requests() {
+        let no_html = || false;
+        assert!(wants_headless_shim(None, true, no_html), "overlay requests alone");
+        assert!(wants_headless_shim(None, false, || true), "HTML surface alone");
+        assert!(!wants_headless_shim(None, false, no_html));
+        assert!(!wants_headless_shim(Some("0"), true, || true), "turned off");
+        assert!(wants_headless_shim(Some("1"), false, no_html), "forced on");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn finds_steam_html_surface_across_chunk_boundary_and_sets_ld_preload() {
@@ -3505,7 +3624,7 @@ mod tests {
         std::fs::write(dir.join("game.exe"), pe_with_sections(&[".text", ".bind"])).unwrap();
         let app = OwnedApp {
             app_id: 1234567,
-            launch: vec![model::LaunchOption { executable: "game.exe".into(), os_list: "windows".into(), arguments: String::new(), working_dir: String::new(), description: String::new() }],
+            launch: vec![model::LaunchOption { executable: "game.exe".into(), beta_key: String::new(), os_list: "windows".into(), arguments: String::new(), working_dir: String::new(), description: String::new() }],
             ..Default::default()
         };
         assert_eq!(mode(&app, &dir), LaunchMode::HeadlessHost { steam_drm: true });
@@ -3559,6 +3678,39 @@ mod tests {
         assert!(!super::group_alive(child.id()));
     }
 
+    #[cfg(not(windows))]
+    fn exit_of(script: &str, stop: bool) -> GameExit {
+        use std::os::unix::process::CommandExt;
+        let child = Command::new("sh").args(["-c", script]).process_group(0).spawn().unwrap();
+        let flag = std::sync::atomic::AtomicBool::new(stop);
+        super::wait_in_dir_cancellable(Path::new("/nonexistent"), child, Some(&flag))
+    }
+
+    /// A game that dies on start (Proton that can't run, a missing library)
+    /// must be reported, not shown as a normal quit.
+    #[cfg(not(windows))]
+    #[test]
+    fn reports_a_game_that_fails_right_after_starting() {
+        // The grace spent making sure nothing else runs isn't play time, or a
+        // game dying at 8 s would count as 10 s and slip past the cutoff.
+        let quick = exit_of("exit 5", false);
+        assert!(quick.lifetime < Duration::from_secs(1), "lifetime counted the grace: {:?}", quick.lifetime);
+        let failure = exit_of("exit 127", false).launch_failure("Some Game").expect("an error for the early failure");
+        assert!(failure.contains("Some Game") && failure.contains("127"), "{failure}");
+        assert_eq!(exit_of("exit 0", false).launch_failure("Some Game"), None);
+        assert_eq!(exit_of("exit 1", true).launch_failure("Some Game"), None, "a stop the player asked for isn't a failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_runs_and_signals_in_launch_failures() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |raw: i32, secs: u64| GameExit { status: Some(std::process::ExitStatus::from_raw(raw)), lifetime: Duration::from_secs(secs), stopped: false };
+        assert_eq!(exit(1 << 8, 600).launch_failure("Some Game"), None, "a crash after playing isn't a failed launch");
+        assert!(exit(9, 1).launch_failure("Some Game").is_some_and(|m| m.contains("signal 9")));
+        assert_eq!(GameExit { status: None, lifetime: Duration::ZERO, stopped: false }.launch_failure("Some Game"), None);
+    }
+
     /// The real hand-off: Cities: Skylines' dowser leaves its group empty for
     /// a moment before the Paradox Launcher shows up in it. Needs the game
     /// (`AURORA_TEST_DOWSER=<game folder>`) and a display; kills the launcher.
@@ -3590,6 +3742,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sir-pid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join(".steam").join("steam.pid");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // No file before: written, then removed.
         let f = super::HostPidFile::write(path.clone(), 4242).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "4242\n");
@@ -3604,6 +3757,18 @@ mod tests {
         std::fs::write(&path, "777\n").unwrap();
         drop(f);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "777\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn host_pid_file_needs_an_existing_dot_steam() {
+        let dir = std::env::temp_dir().join(format!("sir-pid-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dot_steam = dir.join(".steam");
+        assert!(super::HostPidFile::write(dot_steam.join("steam.pid"), 4242).is_none());
+        assert!(!dot_steam.exists(), "created a stray .steam");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3715,7 +3880,7 @@ mod tests {
             app_id: 1,
             name: "Test".into(),
             categories,
-            launch: vec![model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: "windows".into() }],
+            launch: vec![model::LaunchOption { executable: exe.into(), arguments: String::new(), working_dir: String::new(), description: String::new(), beta_key: String::new(), os_list: "windows".into() }],
             ..Default::default()
         }
     }
@@ -3894,7 +4059,7 @@ mod tests {
                 arguments: String::new(),
                 working_dir: String::new(),
                 description: String::new(),
-                os_list: "linux".into(),
+                beta_key: String::new(), os_list: "linux".into(),
             }],
             ..Default::default()
         };
@@ -3905,7 +4070,7 @@ mod tests {
             "-mono-assembly-path=/tmp/evil".into(),
             "+exec autoexec.cfg".into(),
         ] {
-            let args = LaunchArgs { user: "-novid".into(), connect: payload.clone(), controller: 0 };
+            let args = LaunchArgs { user: "-novid".into(), connect: payload.clone(), controller: 0, entry: None };
             assert!(spawn(&test_app, &dir, &args, None).is_err(), "spawn must fail closed for {payload}");
             assert!(spawn_with_steamclient(&test_app, &dir, &args, "127.0.0.1:1:tok", "acct", None, None, false).is_err());
             assert!(run_through_steam(480, &args, 1, false, || {}).unwrap_err().contains("refusing launch"));
@@ -3919,6 +4084,7 @@ mod tests {
             user: format!("SAFE_VAR=ok '{}' %command% -novid", good_wrap.display()),
             connect: "+connect 127.0.0.1:27015 +password pass123".into(),
             controller: 0,
+            entry: None,
         };
         let mut child = spawn(&test_app, &dir, &ok_args, None).unwrap();
         assert!(child.wait().unwrap().success());
@@ -4062,7 +4228,7 @@ mod dry_run {
         let app = model::OwnedApp {
             app_id,
             name: "dry run".into(),
-            launch: vec![model::LaunchOption { executable: exe, arguments: String::new(), working_dir: String::new(), description: String::new(), os_list: "windows".into() }],
+            launch: vec![model::LaunchOption { executable: exe, arguments: String::new(), working_dir: String::new(), description: String::new(), beta_key: String::new(), os_list: "windows".into() }],
             ..Default::default()
         };
         println!("mode: {:?}", super::mode(&app, &dir));

@@ -76,6 +76,9 @@ pub enum FromGame {
     ScreenshotChunk(Vec<u8>),
     /// Finish streaming a captured RGB screenshot.
     ScreenshotEnd,
+    /// Whether the system cursor shows while the overlay is open; when it
+    /// doesn't (the game hid it), the app draws its own.
+    CursorShown(bool),
 }
 
 /// One texture change, in egui's terms (`TexturesDelta`).
@@ -142,6 +145,7 @@ const FRAME: u8 = 10;
 const SET_OPEN: u8 = 11;
 const CONFIG: u8 = 12;
 const TAKE_SCREENSHOT: u8 = 13;
+const CURSOR_SHOWN: u8 = 14;
 
 struct W(Vec<u8>);
 
@@ -292,6 +296,10 @@ impl FromGame {
             FromGame::ScreenshotEnd => {
                 w.u8(SCREENSHOT_END);
             }
+            FromGame::CursorShown(shown) => {
+                w.u8(CURSOR_SHOWN);
+                w.u8(*shown as u8);
+            }
         }
         w.0
     }
@@ -332,6 +340,7 @@ impl FromGame {
             }
             SCREENSHOT_CHUNK => FromGame::ScreenshotChunk(r.bytes()?.to_vec()),
             SCREENSHOT_END => FromGame::ScreenshotEnd,
+            CURSOR_SHOWN => FromGame::CursorShown(r.u8()? != 0),
             _ => return Err(bad()),
         })
     }
@@ -508,6 +517,7 @@ mod tests {
             FromGame::ScreenshotStart { width: 2, height: 1 },
             FromGame::ScreenshotChunk(vec![1, 2, 3, 4, 5, 6]),
             FromGame::ScreenshotEnd,
+            FromGame::CursorShown(true),
             FromGame::Input {
                 modifiers: MOD_SHIFT | MOD_CTRL,
                 events: vec![

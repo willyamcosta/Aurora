@@ -87,6 +87,10 @@ pub struct Prefs {
     /// Linux: a Proton forced for single games (their Manage menu).
     #[serde(default)]
     pub proton_per_app: std::collections::BTreeMap<model::AppId, String>,
+    /// The launch option Play starts, for games that have several (Steam's
+    /// "Selected Launch Option"); games not listed ask.
+    #[serde(default)]
+    pub selected_launch_option: std::collections::BTreeMap<model::AppId, usize>,
     /// Games whose first-launch anti-cheat warning was accepted.
     pub anti_cheat_acknowledged: BTreeSet<model::AppId>,
     /// Linux: compile a game's shaders before it starts (Settings > Downloads).
@@ -175,6 +179,7 @@ impl Default for Prefs {
             drm_host_ack: false,
             proton_override: None,
             proton_per_app: Default::default(),
+            selected_launch_option: Default::default(),
             anti_cheat_acknowledged: BTreeSet::new(),
             precompile_shaders: true,
             gameplay_downloads: false,
@@ -262,6 +267,9 @@ pub struct SteamApp {
     /// A window size asked for but not reached yet: (size, resizable, frames
     /// waited).
     pending_size: Option<([f32; 2], bool, u32)>,
+    /// The window left a stage the user could maximize, so it may still be
+    /// maximized while `pending_size` is reached.
+    may_unmaximize: bool,
     /// True once the current window mode has been clamped against `monitor_size`.
     monitor_clamped: bool,
     /// Last `ViewportCommand::IMEAllowed` state sent to suppress OS virtual keyboards while Aurora's OSK is active.
@@ -273,6 +281,10 @@ pub struct SteamApp {
     links: std::sync::mpsc::Receiver<crate::links::LinkRequest>,
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
     anti_cheat_notices: VecDeque<AntiCheatNotice>,
+    /// Launches waiting for the player to pick a launch option.
+    launch_choices: VecDeque<crate::launch_choice::LaunchChoice>,
+    /// A friend's game being joined once it says how.
+    join_wait: Option<crate::friend_game::JoinWait>,
     /// Links waiting for sign-in to finish.
     pending_links: Vec<String>,
     /// Main window is hidden in the tray.
@@ -409,6 +421,7 @@ impl SteamApp {
         }));
         client::set_proton_override(prefs.proton_override.clone());
         client::set_app_protons(prefs.proton_per_app.clone());
+        client::set_selected_launches(prefs.selected_launch_option.clone());
         client::set_anti_cheat_acknowledged(prefs.anti_cheat_acknowledged.clone());
         client::set_gameplay_downloads(prefs.gameplay_downloads);
         client::set_controller_settings(prefs.controller.clone());
@@ -476,6 +489,7 @@ impl SteamApp {
             last_frame: None,
             center_window: None,
             pending_size: None,
+            may_unmaximize: false,
             monitor_clamped: false,
             last_ime_allowed: None,
             tray: crate::tray::Tray::new(cc),
@@ -485,6 +499,8 @@ impl SteamApp {
             links: crate::links::listen(cc.egui_ctx.clone()),
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
+            launch_choices: VecDeque::new(),
+            join_wait: None,
             pending_links: link.into_iter().collect(),
             hidden: false,
             tray_restore_retry_at: None,
@@ -549,15 +565,24 @@ impl SteamApp {
             self.local = l;
         }
         let now = ctx.input(|i| i.time);
+        let focused = [egui::ViewportId::ROOT, crate::friends_window::viewport_id()].into_iter().any(|id| ctx.input_for(id, |i| i.focused));
+        let away = crate::desktop_notify::Away { unfocused: !focused, overlay_in_game: self.overlay.ingame.is_some(), now: crate::desktop_notify::unix_now() };
         while let Ok(e) = self.events.try_recv() {
             // Toast-worthy things are decided before state changes.
             if let Event::Message(m) = &e {
                 let open = (self.prefs.page == "community" && self.current_arg.as_deref() == Some(&m.friend.to_string()))
                     || (self.friends_window.open && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Friend(m.friend)));
-                if m.from != self.state.steam_id && !open && self.prefs.toast_messages {
+                if m.from != self.state.steam_id && self.prefs.toast_messages {
                     let name = self.state.persona(m.from).name;
                     let body = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
-                    self.toast(now, name, body);
+                    // An open conversation in a window nobody is looking at
+                    // still gets a desktop notification, like Steam's.
+                    if away.wants(m.time) {
+                        crate::desktop_notify::show(&self._rt, name.clone(), body.clone());
+                    }
+                    if !open {
+                        self.toast(now, name, body);
+                    }
                 }
             }
             if let Event::GroupMessage(m) = &e {
@@ -577,6 +602,9 @@ impl SteamApp {
                             let group_name = self.state.group_display_name(g);
                             let sender = self.state.persona(m.from).display_name();
                             let preview = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
+                            if away.wants(m.time) {
+                                crate::desktop_notify::show(&self._rt, group_name.clone(), format!("{sender}: {preview}"));
+                            }
                             self.toast(now, group_name, format!("{sender}: {preview}"));
                         }
                     }
@@ -599,6 +627,8 @@ impl SteamApp {
                 }
                 Event::LoggedOut { reason } => {
                     self.anti_cheat_notices.clear();
+                    self.launch_choices.clear();
+                    self.join_wait = None;
                     if !self.bigpicture.system.is_steam_deck() {
                         self.bigpicture.leave(ctx);
                     }
@@ -631,6 +661,17 @@ impl SteamApp {
                     if self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Group(*gid)) {
                         self.friends_window.chat = None;
                         self.friends_window.group_ui.chat_id = None;
+                    }
+                }
+                Event::LaunchChoice { app_id, install_dir, args, choices } => {
+                    if !self.launch_choices.iter().any(|c| c.app_id == *app_id) {
+                        self.launch_choices.push_back(crate::launch_choice::LaunchChoice {
+                            app_id: *app_id,
+                            install_dir: install_dir.clone(),
+                            args: args.clone(),
+                            choices: choices.clone(),
+                            picked: 0,
+                        });
                     }
                 }
                 Event::AntiCheatWarning { app_id, install_dir, args, skip_cloud } => {
@@ -796,6 +837,11 @@ impl SteamApp {
                 Action::ToggleOverlay => self.overlay.toggle(),
                 Action::ToggleSmallMode => self.prefs.small_mode = !self.prefs.small_mode,
                 Action::EnterBigPicture => self.bigpicture.enter(ctx),
+                Action::JoinFriendGame(friend) => {
+                    if let Some(app_id) = self.state.persona(friend).game_app_id {
+                        self.join_wait = Some(crate::friend_game::JoinWait { friend, app_id });
+                    }
+                }
                 Action::JoinGame { app_id, connect } => {
                     let now = ctx.input(|i| i.time);
                     if let Err(msg) = client::safe_connect_args(&connect) {
@@ -887,6 +933,7 @@ impl SteamApp {
         }
         self.prefs.proton_override = client::proton_override();
         self.prefs.proton_per_app = client::app_protons();
+        self.prefs.selected_launch_option = client::selected_launches();
         self.prefs.gameplay_downloads = client::gameplay_downloads();
         self.prefs.controller = client::controller_settings();
         self.prefs.controller_bindings = client::app_bindings();
@@ -1000,6 +1047,38 @@ impl SteamApp {
         }
         sync_texture(ctx, &mut self.bg_tex, bg_path.as_deref(), bg_wrap, "theme-bg");
         sync_texture(ctx, &mut self.logo_tex, logo_path.as_deref(), egui::TextureWrapMode::ClampToEdge, "theme-logo");
+    }
+
+    fn launch_choice_prompt(&mut self, ctx: &egui::Context) {
+        let Some(notice) = self.launch_choices.front_mut() else { return };
+        let Some(app) = self.state.apps.as_ref().and_then(|apps| apps.get(&notice.app_id)) else {
+            self.launch_choices.pop_front();
+            return;
+        };
+        let labels = crate::launch_choice::labels(app, &notice.choices);
+        let Some(answer) = crate::launch_choice::ask(ctx, &self.prefs.theme, &app.name, &labels, notice) else { return };
+        let crate::launch_choice::LaunchChoice { app_id, install_dir, args, .. } = self.launch_choices.pop_front().unwrap();
+        match answer {
+            crate::launch_choice::Answer::Play(entry) => self.client.send(Command::Launch { app_id, install_dir, args: args.with_entry(entry) }),
+            crate::launch_choice::Answer::Cancel => {
+                if self.launch_popup.as_ref().is_some_and(|popup| popup.app_id == app_id) {
+                    self.launch_popup = None;
+                }
+            }
+        }
+    }
+
+    /// Join a friend once their game says how, or let the player give up.
+    fn join_wait_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        use crate::friend_game::{JoinStep, join_step, waiting_dialog};
+        let Some(wait) = &self.join_wait else { return };
+        match join_step(wait, &self.state.persona(wait.friend)) {
+            JoinStep::Join(connect) => actions.push(Action::JoinGame { app_id: wait.app_id, connect }),
+            JoinStep::Give => {}
+            JoinStep::Wait if !waiting_dialog(ctx, &self.prefs.theme, wait) => return,
+            JoinStep::Wait => {}
+        }
+        self.join_wait = None;
     }
 
     fn anti_cheat_notice(&mut self, ctx: &egui::Context) {
@@ -1136,8 +1215,13 @@ impl SteamApp {
         if !accepts {
             return;
         }
+        if let Some(invite) = crate::overlay::invite_for_request(app_id, dialog, target, &self.state) {
+            self.overlay.open_for_game_request(ctx);
+            self.overlay.show_invites(invite);
+            return;
+        }
         let (page, arg) = match dialog {
-            "friends" | "players" | "invite" | "invite_connect" => ("community".into(), None),
+            "friends" | "players" => ("community".into(), None),
             "settings" => ("settings".into(), None),
             "community" | "officialgamegroup" => View::Hub { app: app_id, tab: HubTab::All }.to_page(),
             "stats" | "achievements" => View::Achievements { app: app_id, friend: None }.to_page(),
@@ -1340,7 +1424,7 @@ impl eframe::App for SteamApp {
             return;
         }
         self.handle_links(ctx, frame, &mut actions);
-        if !self.anti_cheat_notices.is_empty() && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true))) {
+        if (!self.anti_cheat_notices.is_empty() || !self.launch_choices.is_empty()) && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true))) {
             self.show_window(ctx, frame, None);
         }
         if frame.is_window_attached() || self.tray.available() {
@@ -1521,7 +1605,7 @@ impl eframe::App for SteamApp {
         let launch_dialog = signed_in_now && self.registry.with_ext::<crate::builtin::library::Library, _>(
             "library", env, |lib, _| lib.launch_dialog_pending(),
         ).unwrap_or(false);
-        let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty();
+        let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty() || !self.launch_choices.is_empty();
         self.bigpicture.launch_dialog = launch_dialog;
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
@@ -1564,7 +1648,8 @@ impl eframe::App for SteamApp {
             self.center_window = None;
             self.monitor_clamped = false;
         } else if self.window_mode != Some(mode) {
-            self.window_mode = Some(mode);
+            let previous = self.window_mode.replace(mode);
+            self.may_unmaximize = matches!(previous, Some(WindowMode::Main | WindowMode::DeckPreview | WindowMode::Small));
             let (base_size, base_min, resizable) = match mode {
                 WindowMode::Main => ([1440.0, 900.0], [900.0, 580.0], true),
                 // `--steam-deck=window` previews Steam Deck's native 1280×800 geometry.
@@ -1603,7 +1688,9 @@ impl eframe::App for SteamApp {
                 self.center_window = None;
                 self.pending_size = None;
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                if self.may_unmaximize {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
                 self.pending_size = Some((size, resizable, 0));
                 // Restore a saved main-window position, else center once the
@@ -1660,10 +1747,10 @@ impl eframe::App for SteamApp {
                 }
                 self.pending_size = None;
             } else {
-                if maximized {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                } else if tries % 10 == 9 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+                match crate::window_fit::size_retry(tries, maximized, self.may_unmaximize) {
+                    crate::window_fit::SizeRetry::Unmaximize => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false)),
+                    crate::window_fit::SizeRetry::Resize => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into())),
+                    crate::window_fit::SizeRetry::Wait => {}
                 }
                 self.pending_size = Some((size, resizable, tries + 1));
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -1782,7 +1869,9 @@ impl eframe::App for SteamApp {
         };
         if signed_in {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs(ui, cx));
+            self.launch_choice_prompt(&ctx);
             self.anti_cheat_notice(&ctx);
+            self.join_wait_dialog(&ctx, &mut actions);
         }
         let env = Env {
             state: &self.state, local: &self.local, theme: &self.prefs.theme,

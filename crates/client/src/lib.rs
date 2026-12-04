@@ -16,6 +16,8 @@ pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
 mod launch;
+mod launch_entry;
+pub use launch_entry::{selected_launch, selected_launches, set_selected_launch, set_selected_launches};
 #[cfg(not(windows))]
 pub mod shaders;
 mod installscript;
@@ -28,6 +30,7 @@ pub mod cloud;
 pub mod reviews;
 pub mod discovery;
 pub mod store_recs;
+mod achievement_list;
 pub mod wishlist;
 pub mod collections;
 pub mod regions;
@@ -73,8 +76,8 @@ pub use pads::{
     set_settings as set_controller_settings, settings as controller_settings, subscribe_launcher_pads,
     trigger_touchpad_haptic, trigger_test_rumble, virtual_pad_available, virtual_pad_backend, virtual_pad_hint,
 };
-pub use launch::{LaunchArgs, LaunchMode, STEAM_DRM, acknowledge_anti_cheat, app_overlay_enabled, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, overlay_enabled, proton_builds, proton_override, app_proton, app_protons, default_proton, native_build, NATIVE, DEFAULT_PROTON, non_steam_compat_data, safe_connect_args, set_app_overlay, set_app_proton, set_app_protons, set_anti_cheat_acknowledged, set_overlay_disabled_apps, set_overlay_enabled, set_overlay_hotkeys, set_prefer_official as launch_through_steam, set_proton_override, set_steam_setting, steam_setting, steam_settings_locked, SteamSetting, apply_steam_prefs, gameplay_downloads, set_gameplay_downloads, spawn_non_steam};
-pub use state::State;
+pub use launch::{LaunchArgs, LaunchMode, STEAM_DRM, acknowledge_anti_cheat, launch_choices, app_overlay_enabled, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, overlay_enabled, proton_builds, proton_override, app_proton, app_protons, default_proton, native_build, NATIVE, DEFAULT_PROTON, non_steam_compat_data, safe_connect_args, set_app_overlay, set_app_proton, set_app_protons, set_anti_cheat_acknowledged, set_overlay_disabled_apps, set_overlay_enabled, set_overlay_hotkeys, set_prefer_official as launch_through_steam, set_proton_override, set_steam_setting, steam_setting, steam_settings_locked, SteamSetting, apply_steam_prefs, gameplay_downloads, set_gameplay_downloads, spawn_non_steam};
+pub use state::{PlayRecord, State};
 pub use store::SavedAccount;
 
 use model::{
@@ -150,6 +153,9 @@ pub enum Command {
     /// Invite a friend into the running game's lobby: lets them in (private
     /// lobbies) and sends a game invite that joins it.
     InviteToLobby { app_id: AppId, lobby: u64, friend: SteamId },
+    /// Invite a friend to a game (with the arguments that join you, or none
+    /// to just start it), as Steam's client does.
+    InviteToGame { app_id: AppId, connect: String, friend: SteamId },
     /// Send a friend request, or accept one you received.
     AddFriend { steam_id: SteamId },
     /// Remove a friend, or ignore a friend request.
@@ -277,7 +283,7 @@ pub enum Command {
     PostReview { app_id: AppId, text: String, recommended: bool, public: bool, allow_comments: bool, language: String },
     DeleteReview { app_id: AppId },
     /// The store's personal picks (discovery queues, friends, tags).
-    LoadStoreRecommendations { language: String },
+    LoadStoreRecommendations { language: String, country: String },
     /// The groups a profile belongs to.
     LoadGroups { steam_id: SteamId },
     /// A game's trading-card collection on a profile (`foil`: the foil set).
@@ -419,6 +425,7 @@ impl std::fmt::Debug for Command {
             Command::SendMessage { to, text } => f.debug_struct("SendMessage").field("to", to).field("text", text).finish(),
             Command::SendChatAttachment { recipient, .. } => f.debug_struct("SendChatAttachment").field("recipient", recipient).finish_non_exhaustive(),
             Command::InviteToLobby { app_id, lobby, friend } => f.debug_struct("InviteToLobby").field("app_id", app_id).field("lobby", lobby).field("friend", friend).finish(),
+            Command::InviteToGame { app_id, connect, friend } => f.debug_struct("InviteToGame").field("app_id", app_id).field("connect", connect).field("friend", friend).finish(),
             Command::AddFriend { steam_id } => f.debug_struct("AddFriend").field("steam_id", steam_id).finish(),
             Command::RemoveFriend { steam_id } => f.debug_struct("RemoveFriend").field("steam_id", steam_id).finish(),
             Command::SetNickname { steam_id, nickname } => f.debug_struct("SetNickname").field("steam_id", steam_id).field("nickname", nickname).finish(),
@@ -495,7 +502,7 @@ impl std::fmt::Debug for Command {
             Command::LoadMyReview { app_id } => f.debug_struct("LoadMyReview").field("app_id", app_id).finish(),
             Command::PostReview { app_id, text, recommended, public, allow_comments, language } => f.debug_struct("PostReview").field("app_id", app_id).field("text", text).field("recommended", recommended).field("public", public).field("allow_comments", allow_comments).field("language", language).finish(),
             Command::DeleteReview { app_id } => f.debug_struct("DeleteReview").field("app_id", app_id).finish(),
-            Command::LoadStoreRecommendations { language } => f.debug_struct("LoadStoreRecommendations").field("language", language).finish(),
+            Command::LoadStoreRecommendations { language, country } => f.debug_struct("LoadStoreRecommendations").field("language", language).field("country", country).finish(),
             Command::LoadGroups { steam_id } => f.debug_struct("LoadGroups").field("steam_id", steam_id).finish(),
             Command::LoadCardSet { steam_id, app_id, foil } => f.debug_struct("LoadCardSet").field("steam_id", steam_id).field("app_id", app_id).field("foil", foil).finish(),
             Command::LoadNotifications => f.write_str("LoadNotifications"),
@@ -614,6 +621,10 @@ pub enum Event {
     GameOverlay { app_id: AppId, dialog: String, target: String },
     /// Launch paused before a detected anti-cheat game uses the headless host.
     AntiCheatWarning { app_id: AppId, install_dir: PathBuf, args: LaunchArgs, skip_cloud: bool },
+    /// Launch paused to ask which of the game's launch options to start
+    /// (`choices` index its launch options); send it again with
+    /// [`LaunchArgs::with_entry`].
+    LaunchChoice { app_id: AppId, install_dir: PathBuf, args: LaunchArgs, choices: Vec<usize> },
     /// How a game is being started.
     LaunchMode { app_id: AppId, mode: LaunchMode },
     /// A game's shaders are compiling before it starts (`done` of `total`
@@ -641,6 +652,8 @@ pub enum Event {
     GameConnect { app_id: AppId, connect: Option<String> },
     /// A chat message, incoming or sent by you (`from == your SteamID`).
     Message(ChatMessage),
+    /// A message we showed as sent didn't reach Steam: take it out again.
+    MessageNotSent { friend: SteamId, text: String },
     Typing { from: SteamId },
     History { friend: SteamId, messages: Vec<ChatMessage> },
     ChatGroups(Vec<ChatGroup>),

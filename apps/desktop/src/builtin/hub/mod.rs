@@ -602,7 +602,9 @@ fn author(ui: &mut Ui, t: &Theme, io: &mut Io, id: SteamId, fallback: &str, size
         w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), size, None);
         ui.label(w::text_semibold(if name.is_empty() { "…".to_string() } else { name }, (size * 0.5).clamp(11.5, 14.0), t.text));
     });
-    if id != 0 && r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("View profile")).clicked() {
+    let response = r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("View profile"));
+    crate::friend_game::context_menu(&response, t, io.state, &p, &mut io.actions);
+    if id != 0 && response.clicked() {
         io.go(View::Page("profile".into(), Some(id.to_string())));
     }
 }

@@ -207,6 +207,9 @@ fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, nu
             let avatar = p.avatar.clone().unwrap_or_else(|| model::art::avatar(None));
             let r = w::avatar(ui, t, &avatar, if op { 40.0 } else { 32.0 }, None);
             let name = ui.add(egui::Label::new(w::text_semibold(&p.name, 14.0, if op { t.accent } else { t.text })).sense(Sense::click()));
+            let persona = io.state.persona(p.author);
+            crate::friend_game::context_menu(&r, t, io.state, &persona, &mut io.actions);
+            crate::friend_game::context_menu(&name, t, io.state, &persona, &mut io.actions);
             if (r.clicked() || name.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()) && p.author != 0 {
                 io.go(View::Page("profile".into(), Some(p.author.to_string())));
             }

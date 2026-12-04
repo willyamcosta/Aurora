@@ -20,7 +20,7 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 
 /// Bump when [`parse_app`] reads something new, so saved libraries are
 /// fetched again in full instead of missing the new field.
-const PARSE_VERSION: u32 = 1;
+const PARSE_VERSION: u32 = 3;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -417,6 +417,7 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
                             .and_then(|c| c.str("oslist"))
                             .unwrap_or_default()
                             .into(),
+                        beta_key: o.obj("config").and_then(|c| c.str("betakey")).unwrap_or_default().into(),
                     })
                 })
                 .collect()
@@ -504,15 +505,20 @@ fn parse_depots(info: &vdf::Obj) -> Vec<model::DepotInfo> {
             let config = o.obj("config");
             let c = |k: &str| config.and_then(|c| c.str(k)).unwrap_or_default().to_string();
             let mut manifests = Vec::new();
+            let mut download_sizes = Vec::new();
             if let Some(m) = o.obj("manifests") {
                 for (branch, val) in m.iter() {
-                    // New format: { "gid": .., "size": .. }; old: plain gid.
-                    let (gid, size) = match val {
-                        vdf::Value::Obj(x) => (x.u64("gid").unwrap_or(0), x.u64("size").unwrap_or(0)),
-                        vdf::Value::Str(s) => (s.parse().unwrap_or(0), 0),
+                    // New format: { "gid": .., "size": .., "download": .. }; old: plain gid.
+                    let (gid, size, download) = match val {
+                        vdf::Value::Obj(x) => (x.u64("gid").unwrap_or(0), x.u64("size").unwrap_or(0), x.u64("download")),
+                        vdf::Value::Str(s) => (s.parse().unwrap_or(0), 0, None),
                     };
-                    if gid != 0 {
-                        manifests.push((branch.to_string(), gid, size));
+                    if gid == 0 {
+                        continue;
+                    }
+                    manifests.push((branch.to_string(), gid, size));
+                    if let Some(download) = download {
+                        download_sizes.push((branch.to_string(), download));
                     }
                 }
             }
@@ -525,6 +531,7 @@ fn parse_depots(info: &vdf::Obj) -> Vec<model::DepotInfo> {
                 dlc_app: o.u64("dlcappid").map(|d| d as AppId),
                 shared_install: o.str("sharedinstall") == Some("1") || o.u64("depotfromapp").is_some(),
                 manifests,
+                download_sizes,
             })
         })
         .collect()
@@ -577,6 +584,30 @@ mod tests {
         assert_eq!(app.name, "Team Fortress 2");
         assert_eq!(app.kind, "game");
         assert_eq!(app.launch[0].executable, "tf_win64.exe");
+    }
+
+    #[test]
+    fn depot_sizes_keep_download_apart_from_installed() {
+        let text = r#""appinfo" { "common" { "name" "Game" "type" "Game" }
+            "depots" { "101" { "config" { "oslist" "windows" }
+                "manifests" { "public" { "gid" "7" "size" "1100000000" "download" "299500000" } } }
+              "102" { "manifests" { "public" "8" } } } }"#;
+        let app = super::parse_app(100, text).unwrap();
+        let base = app.depots.iter().find(|d| d.id == 101).unwrap();
+        assert_eq!(base.manifest("public"), Some((7, 1_100_000_000)), "installed size stays the manifest size");
+        assert_eq!(base.download_size("public"), Some(299_500_000));
+        let old = app.depots.iter().find(|d| d.id == 102).unwrap();
+        assert_eq!(old.download_size("public"), None, "plain-gid manifests carry no download size");
+    }
+
+    #[test]
+    fn launch_options_for_a_beta_branch_say_so() {
+        let text = r#""appinfo" { "common" { "name" "Game" "type" "Game" } "config" { "launch" {
+            "0" { "executable" "Game.exe" "description" "using Vulkan" "config" { "oslist" "windows" } }
+            "1" { "executable" "Game.console.exe" "config" { "oslist" "windows" "betakey" "dev" } } } } }"#;
+        let app = super::parse_app(1, text).unwrap();
+        let beta_keys: Vec<&str> = app.launch.iter().map(|o| o.beta_key.as_str()).collect();
+        assert_eq!(beta_keys, ["", "dev"]);
     }
 }
 

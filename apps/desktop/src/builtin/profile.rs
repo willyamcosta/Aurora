@@ -328,6 +328,8 @@ impl Extension for Profile {
                         w::paint_cover_animated(ui, Rect::from_center_size(img.center(), img.size() * 1.22), frame, CornerRadius::ZERO, AVATAR_FPS);
                     }
                 }
+                let avatar = ui.interact(avatar_box, ui.scope_id().with(("profile-avatar", id)), Sense::click());
+                crate::friend_game::page_context_menu(&avatar, &t, ctx, &persona);
                 let name_x = col.left() + 228.0;
                 let name_w = (right_x - GUTTER - name_x).max(160.0);
                 let mut name_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(name_x, header_top + 28.0), vec2(name_w, col_h))).layout(Layout::top_down(Align::Min)));
@@ -582,6 +584,7 @@ impl Profile {
                         let color = crate::shell::status_color(t, p);
                         ui.painter().text(pos2(av.right() + 10.0, r.top() + 13.0), Align2::LEFT_CENTER, &p.name, w::font_semibold(13.0), t.text);
                         ui.painter().text(pos2(av.right() + 10.0, r.top() + 29.0), Align2::LEFT_CENTER, crate::shell::status_text(ctx.state, p), w::font(11.5), color);
+                        crate::friend_game::page_context_menu(&resp, t, ctx, p);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             ctx.navigate("profile", Some(p.steam_id.to_string()));
                         }
@@ -690,13 +693,17 @@ impl Profile {
                         }
                         None => w::placeholder(ui, t, av, "", CornerRadius::same(4)),
                     }
+                    let author = ctx.state.persona(c.author);
+                    crate::friend_game::page_context_menu(&resp, t, ctx, &author);
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         ctx.navigate("profile", Some(c.author.to_string()));
                     }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
-                            if ui.add(egui::Label::new(w::text_semibold(&c.name, 13.5, t.accent)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            let name = ui.add(egui::Label::new(w::text_semibold(&c.name, 13.5, t.accent)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            crate::friend_game::page_context_menu(&name, t, ctx, &author);
+                            if name.clicked() {
                                 ctx.navigate("profile", Some(c.author.to_string()));
                             }
                             if c.time > 0 {

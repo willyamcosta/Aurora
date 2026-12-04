@@ -216,11 +216,26 @@ pub struct DepotInfo {
     pub shared_install: bool,
     /// (branch, manifest gid, size in bytes)
     pub manifests: Vec<(String, u64, u64)>,
+    /// (branch, compressed bytes to download); the manifest size above is
+    /// what the files take on disk once unpacked.
+    #[serde(default)]
+    pub download_sizes: Vec<(String, u64)>,
 }
 
 impl DepotInfo {
     pub fn manifest(&self, branch: &str) -> Option<(u64, u64)> {
-        self.manifests.iter().find(|m| m.0 == branch).or_else(|| self.manifests.iter().find(|m| m.0 == "public")).map(|m| (m.1, m.2))
+        self.manifest_entry(branch).map(|m| (m.1, m.2))
+    }
+
+    /// Compressed size of the manifest [`Self::manifest`] picks: read from
+    /// that same branch only, so a branch never borrows public's size.
+    pub fn download_size(&self, branch: &str) -> Option<u64> {
+        let resolved = &self.manifest_entry(branch)?.0;
+        self.download_sizes.iter().find(|m| &m.0 == resolved).map(|m| m.1)
+    }
+
+    fn manifest_entry(&self, branch: &str) -> Option<&(String, u64, u64)> {
+        self.manifests.iter().find(|m| m.0 == branch).or_else(|| self.manifests.iter().find(|m| m.0 == "public"))
     }
 }
 
@@ -364,7 +379,7 @@ impl OwnedApp {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LaunchOption {
     pub executable: String,
     pub arguments: String,
@@ -372,6 +387,10 @@ pub struct LaunchOption {
     pub description: String,
     /// Empty means any OS.
     pub os_list: String,
+    /// The beta branch this option is for (developer entries); empty for
+    /// everyone.
+    #[serde(default)]
+    pub beta_key: String,
 }
 
 impl LaunchOption {
@@ -481,6 +500,10 @@ pub struct Persona {
     /// How to join them: the game's own launch arguments (rich presence "connect").
     #[serde(default)]
     pub connect: Option<String>,
+    /// Their game says it can be joined (Steam's "in joinable game" persona
+    /// flag), even before it has published a connect string.
+    #[serde(default)]
+    pub joinable: bool,
     /// They're broadcasting their game on Steam.
     #[serde(default)]
     pub broadcasting: bool,
@@ -1262,6 +1285,9 @@ impl Default for ReviewFilter {
 /// The store's picks for you, from Steam's personal sources.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoreRecommendations {
+    /// The country they were asked for with (the discovery queues depend on it).
+    #[serde(default)]
+    pub country: String,
     /// Discovery queues by shelf id ("ml", "on_sale", "free", "coming_soon").
     pub queues: Vec<(String, Vec<AppId>)>,
     /// Games your friends play a lot lately: (game, how many friends).
@@ -1818,6 +1844,78 @@ pub struct Achievement {
     pub unlock_time: u64,
     /// Share of players who have it, 0..100.
     pub global_percent: f32,
+    /// How far you are, for a locked achievement that counts something.
+    #[serde(default)]
+    pub progress: Option<AchievementProgress>,
+}
+
+/// Progress toward an achievement, like "win 100 times: 37 / 100".
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct AchievementProgress {
+    pub current: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl AchievementProgress {
+    /// Only a range that grows from `min` to `max` can be shown as progress.
+    pub fn new(current: f64, min: f64, max: f64) -> Option<Self> {
+        (current.is_finite() && min.is_finite() && max.is_finite() && max > min).then(|| Self { current: current.clamp(min, max), min, max })
+    }
+
+    pub fn fraction(&self) -> f32 {
+        ((self.current - self.min) / (self.max - self.min)) as f32
+    }
+
+    /// "37 / 100" or "284,526 / 100,000,000", with decimals only for counts
+    /// that have them.
+    pub fn label(&self) -> String {
+        // Tiny ranges (like 0.04) need more than one decimal to say anything.
+        let decimals = if self.max.abs() < 1.0 { 2 } else { 1 };
+        format!("{} / {}", short_number(self.current, decimals), short_number(self.max, decimals))
+    }
+}
+
+fn short_number(v: f64, decimals: usize) -> String {
+    let rounded = format!("{:.*}", decimals, v.abs());
+    let (whole, fraction) = rounded.split_once('.').unwrap_or((&rounded, ""));
+    let mut out = String::from(if v < 0.0 && rounded.chars().any(|c| c.is_ascii_digit() && c != '0') { "-" } else { "" });
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        out.push('.');
+        out.push_str(fraction);
+    }
+    out
+}
+
+#[cfg(test)]
+mod achievement_progress_tests {
+    use super::AchievementProgress;
+
+    #[test]
+    fn progress_reads_as_a_count_toward_the_goal() {
+        let p = AchievementProgress::new(37.0, 0.0, 100.0).unwrap();
+        assert_eq!(p.label(), "37 / 100");
+        assert!((p.fraction() - 0.37).abs() < 1e-6);
+        assert_eq!(AchievementProgress::new(2.5, 0.0, 10.0).unwrap().label(), "2.5 / 10");
+        assert_eq!(AchievementProgress::new(284_526.0, 0.0, 100_000_000.0).unwrap().label(), "284,526 / 100,000,000");
+        assert_eq!(AchievementProgress::new(9.99, 0.0, 20.0).unwrap().label(), "10 / 20");
+        assert_eq!(AchievementProgress::new(0.01, 0.0, 0.04).unwrap().label(), "0.01 / 0.04");
+    }
+
+    #[test]
+    fn progress_stays_inside_its_range() {
+        assert_eq!(AchievementProgress::new(150.0, 0.0, 100.0).unwrap().current, 100.0);
+        assert_eq!(AchievementProgress::new(-3.0, 0.0, 100.0).unwrap().fraction(), 0.0);
+        assert!(AchievementProgress::new(0.0, 0.0, 0.0).is_none());
+        assert!(AchievementProgress::new(f64::NAN, 0.0, 10.0).is_none());
+    }
 }
 
 /// A game on someone's profile, with their playtime.
@@ -2477,27 +2575,6 @@ pub struct GameInvite {
     pub connect: String,
 }
 
-impl GameInvite {
-    /// A link that starts the game with the join arguments, for invites in
-    /// chat. (Steam strips `[gameinvite]` markup that doesn't come from its
-    /// own client, so we can't send that; lobby invites go through the
-    /// lobby itself and Steam writes their chat message.) Any Steam client
-    /// opens it; ours shows it as an invite card.
-    pub fn link(&self) -> String {
-        if self.connect.is_empty() {
-            return format!("steam://run/{}", self.app_id);
-        }
-        let mut args = String::new();
-        for b in self.connect.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'+' | b':' => args.push(b as char),
-                _ => args.push_str(&format!("%{b:02X}")),
-            }
-        }
-        format!("steam://run/{}//{args}", self.app_id)
-    }
-}
-
 /// Steam chat markup ("BBCode") to plain text plus any embedded game or
 /// group-chat invite.
 pub mod chat {
@@ -2779,6 +2856,12 @@ pub mod chat {
         None
     }
 
+    /// A message you just sent to `friend`, as the chat shows it.
+    pub fn own_message(me: crate::SteamId, friend: crate::SteamId, raw: &str, time: u64) -> crate::ChatMessage {
+        let parsed = parse_message(raw);
+        crate::ChatMessage { friend, from: me, text: parsed.text, time, invite: parsed.invite, group_invite: parsed.group_invite, media: parsed.media }
+    }
+
     /// Parse Steam chat markup into display text plus optional invites and media/link previews.
     pub fn parse_message(raw: &str) -> ParsedChat {
         let mut out = String::new();
@@ -2997,12 +3080,10 @@ pub mod chat {
         }
 
         #[test]
-        fn links() {
+        fn reads_invite_links_from_older_aurora_messages() {
             let me = GameInvite { app_id: 10, connect: "+connect_lobby 1234 -x \"a b\"".into() };
-            assert_eq!(me.link(), "steam://run/10//+connect_lobby%201234%20-x%20%22a%20b%22");
-            assert_eq!(parse(&format!("Join me! {}", me.link())).1, Some(me));
+            assert_eq!(parse("Join me! steam://run/10//+connect_lobby%201234%20-x%20%22a%20b%22").1, Some(me));
             let plain = GameInvite { app_id: 477160, connect: String::new() };
-            assert_eq!(plain.link(), "steam://run/477160");
             assert_eq!(parse("Play it with me! steam://run/477160 now").1, Some(plain));
         }
 
@@ -3269,5 +3350,24 @@ pub fn contains_ignore_case(text: &str, lowercase_query: &str) -> bool {
         text.as_bytes().windows(lowercase_query.len()).any(|w| w.eq_ignore_ascii_case(lowercase_query.as_bytes()))
     } else {
         text.to_lowercase().contains(lowercase_query)
+    }
+}
+
+#[cfg(test)]
+mod depot_size_tests {
+    use super::*;
+
+    #[test]
+    fn download_size_comes_from_the_same_branch_as_the_manifest() {
+        let depot = DepotInfo {
+            manifests: vec![("public".into(), 1, 1000), ("beta".into(), 2, 2000)],
+            download_sizes: vec![("public".into(), 300)],
+            ..Default::default()
+        };
+        assert_eq!(depot.manifest("beta"), Some((2, 2000)));
+        assert_eq!(depot.download_size("beta"), None, "beta's size is unknown, not public's");
+        assert_eq!(depot.download_size("public"), Some(300));
+        // A branch without its own manifest installs public's, so it costs public's download.
+        assert_eq!(depot.download_size("other"), Some(300));
     }
 }

@@ -256,6 +256,9 @@ pub fn header_actions(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sende
 /// Full group chat body: channel bar, message feed with reactions/invites/mentions,
 /// composer, and optional right-hand member list.
 #[allow(clippy::too_many_arguments)]
+/// The member column beside the feed, its separator included.
+const MEMBER_COLUMN_W: f32 = 212.0;
+
 pub fn group_view(
     ui: &mut Ui,
     t: &Theme,
@@ -306,9 +309,12 @@ pub fn group_view(
     let used_h = (ui.cursor().top() - top_y).max(0.0);
     let body_h = (total_h - used_h).floor().max(60.0);
     let show_members = !in_overlay && ui_state.show_members && ui.available_width() > 480.0;
-    let member_w = if show_members { 200.0 } else { 0.0 };
-    let feed_w = (ui.available_width() - if show_members { member_w + 12.0 } else { 0.0 }).max(160.0);
-
+    // The member column (separator included) gets a box of its own width and
+    // the feed exactly the rest. A guessed gap overflowed the row and grew
+    // resizable windows every frame.
+    let side_w = if show_members { MEMBER_COLUMN_W } else { 0.0 };
+    let gap = if show_members { ui.spacing().item_spacing.x } else { 0.0 };
+    let feed_w = (ui.available_width() - side_w - gap).max(160.0);
     ui.allocate_ui_with_layout(vec2(ui.available_width(), body_h), Layout::left_to_right(Align::Min), |ui| {
         ui.set_min_height(body_h);
         ui.set_max_height(body_h);
@@ -318,13 +324,15 @@ pub fn group_view(
             message_feed(ui, t, state, client, &g, active_chat_id, &perms, ui_state, actions, body_h, in_overlay);
         });
         if show_members {
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.allocate_ui_with_layout(vec2(member_w - 8.0, body_h), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(vec2(side_w, body_h), Layout::left_to_right(Align::Min), |ui| {
                 ui.set_min_height(body_h);
                 ui.set_max_height(body_h);
-                member_list(ui, t, state, client, &g, &perms, ui_state, actions, body_h);
+                ui.separator();
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), body_h), Layout::top_down(Align::Min), |ui| {
+                    ui.set_min_height(body_h);
+                    ui.set_max_height(body_h);
+                    member_list(ui, t, state, client, &g, &perms, ui_state, actions, body_h);
+                });
             });
         }
     });
@@ -474,9 +482,10 @@ fn message_feed(
                         } else {
                             t.text
                         };
-                        chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
+                        let avatar = chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
                             group_message_body(ui, t, state, client, g, chat_id, perms, m, ui_state, actions);
                         });
+                        crate::friend_game::context_menu(&avatar, t, state, &p, actions);
                     } else {
                         chat_message_continuation(ui, |ui| {
                             group_message_body(ui, t, state, client, g, chat_id, perms, m, ui_state, actions);
@@ -514,7 +523,7 @@ fn message_feed(
                                 .hint_text(w::text(hint, 14.0, t.text_faint))
                                 .font(w::font(14.5))
                                 .frame(egui::Frame::NONE)
-                                .desired_width((ui.available_width() - 80.0).max(0.0)),
+                                .desired_width(super::community::composer_text_width(ui, t)),
                         )
                         .with_edit_menu();
                     let send = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -850,13 +859,17 @@ fn member_row(
         actions.push(Action::OpenChat(sid));
     }
     resp.context_menu(|ui| {
-        if !is_me && ui.button(format!("{}  {}", icons::CHAT, t!("Send a message"))).clicked() {
-            actions.push(Action::OpenChat(sid));
-            ui.close();
-        }
-        if ui.button(format!("{}  {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
-            actions.push(Action::Navigate { page: "profile".into(), arg: Some(sid.to_string()) });
-            ui.close();
+        if state.friends.get(&sid) == Some(&model::Relationship::Friend) {
+            crate::friend_game::avatar_menu(ui, t, state, p, actions);
+        } else {
+            if !is_me && ui.button(format!("{}  {}", icons::CHAT, t!("Send a message"))).clicked() {
+                actions.push(Action::OpenChat(sid));
+                ui.close();
+            }
+            if ui.button(format!("{}  {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
+                actions.push(Action::Navigate { page: "profile".into(), arg: Some(sid.to_string()) });
+                ui.close();
+            }
         }
         if can_mod && perms.can_kick {
             ui.separator();
@@ -918,7 +931,7 @@ pub fn parse_invite_code(raw: &str) -> Option<String> {
 }
 
 /// Group chat modals (Create, Join by link, Invite friends, Settings/Links/Bans, Channels, Confirmations).
-pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sender, ui_state: &mut GroupUiState) {
+pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sender, ui_state: &mut GroupUiState, actions: &mut Vec<Action>) {
     let Some(mut modal) = ui_state.modal.clone() else { return };
     let mut close = false;
     let width = (ctx.content_rect().width() - 64.0).clamp(260.0, 460.0);
@@ -941,7 +954,9 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                             continue;
                         }
                         let mut checked = selected.contains(&f.steam_id);
-                        if w::check(ui, t, &mut checked, f.display_name()).changed() {
+                        let choice = w::check(ui, t, &mut checked, f.display_name());
+                        crate::friend_game::context_menu(&choice, t, state, &f, actions);
+                        if choice.changed() {
                             if checked {
                                 selected.insert(f.steam_id);
                             } else {
@@ -1004,8 +1019,10 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                             continue;
                         }
                         ui.horizontal(|ui| {
-                            w::avatar(ui, t, &art::avatar(f.avatar_hash.as_deref()), 26.0, None);
-                            ui.label(w::text_medium(f.display_name(), 13.5, t.text));
+                            let avatar = w::avatar(ui, t, &art::avatar(f.avatar_hash.as_deref()), 26.0, None);
+                            crate::friend_game::context_menu(&avatar, t, state, &f, actions);
+                            let name = ui.label(w::text_medium(f.display_name(), 13.5, t.text));
+                            crate::friend_game::context_menu(&name, t, state, &f, actions);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if w::button(ui, t, None, t!("Invite"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                     client.send(Command::InviteToChatGroup { group_id: *group_id, chat_id: *chat_id, friend: f.steam_id });
@@ -1229,8 +1246,13 @@ mod tests {
 
     #[test]
     fn group_view_keeps_window_size() {
+        for t in [Theme::default(), Theme::adwaita(false)] {
+            assert_group_view_keeps_window_size(t);
+        }
+    }
+
+    fn assert_group_view_keeps_window_size(t: Theme) {
         let ctx = egui::Context::default();
-        let t = Theme::default();
         let mut state = State::default();
         let me = 76561197960265729;
         let friend = 76561197960265730;
@@ -1264,7 +1286,7 @@ mod tests {
             }));
         }
         let mut ui_state = GroupUiState::default();
-        let mut heights = Vec::new();
+        let mut sizes = Vec::new();
         for frame in 0..30 {
             let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), time: Some(frame as f64 / 60.0), ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
@@ -1280,11 +1302,11 @@ mod tests {
                         let h = ui.available_height();
                         group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, h);
                     });
-                heights.push(r.map(|r| r.response.rect.height()).unwrap_or(0.0));
+                sizes.push(r.map(|r| r.response.rect.size()).unwrap_or_default());
             });
             out.textures_delta.clear();
         }
-        let last = heights[heights.len() - 1];
-        assert!((last - heights[5]).abs() < 0.5, "group window grew: {:?}", &heights[..]);
+        let last = sizes[sizes.len() - 1];
+        assert!((last - sizes[5]).length() < 0.5, "group window grew: {:?}", &sizes[..]);
     }
 }

@@ -6,7 +6,7 @@ use super::paint::{self, Kind};
 use super::{BigPicture, ChatTarget, Frame, Page, Tab};
 use crate::app::SteamApp;
 use crate::builtin::library::{Library, MainAction};
-use crate::builtin::store::Store;
+use crate::builtin::store::{Rating, Store};
 use client::Command;
 use egui::{Align2, Color32, Id, Rect, Ui, Vec2, pos2, vec2};
 use extensions::Action;
@@ -613,7 +613,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
     };
     let mut all_games: Vec<super::LibraryEntry> = entries
         .iter()
-        .filter(|e| !hidden.contains(&e.app_id))
+        .filter(|e| e.is_game() && !hidden.contains(&e.app_id))
         .map(|e| {
             let runs = e.installed.is_some() || e.owned.is_none_or(|o| runs_here(o));
             let (acct_min, acct_last) = playtime_map.get(&e.app_id).copied().unwrap_or((0, 0));
@@ -1006,14 +1006,10 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     y += 72.0 * s + 44.0 * s;
 
     // Facts.
-    let played = installed.as_ref().and_then(|g| g.playtime_minutes).or_else(|| match f.app.state.player_games.get(&f.app.state.steam_id) {
-        Some(Ok(list)) => list.iter().find(|g| g.app_id == id).map(|g| g.playtime_minutes),
-        _ => None,
-    });
+    let played = f.app.state.my_play_record(id, installed.as_ref());
     let mut facts: Vec<(String, String)> = Vec::new();
-    facts.push((t!("Play time").into(), played.filter(|m| *m > 0).map(ui::playtime).unwrap_or_else(|| t!("None yet").into())));
-    let last = installed.as_ref().and_then(|g| g.last_played);
-    facts.push((t!("Last played").into(), last.map(ui::ago).unwrap_or_else(|| t!("Never").into())));
+    facts.push((t!("Play time").into(), played.playtime_minutes.filter(|m| *m > 0).map(ui::playtime).unwrap_or_else(|| t!("None yet").into())));
+    facts.push((t!("Last played").into(), played.last_played.map(ui::ago).unwrap_or_else(|| t!("Never").into())));
     if let Some(g) = &installed {
         facts.push((t!("Size").into(), ui::bytes(g.size_on_disk)));
     }
@@ -1080,6 +1076,10 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             let hidden = a.hidden && !a.unlocked;
             let desc = if hidden { t!("Hidden until you unlock it").to_string() } else { a.description.clone() };
             let when = if a.unlocked && a.unlock_time > 0 { t!("Unlocked {date}", date = ui::date(a.unlock_time)) } else { t!("{pct}% of players have this", pct = format!("{:.1}", a.global_percent)) };
+            let when = match a.progress {
+                Some(p) if !a.unlocked && !hidden => format!("{}   ·   {when}", p.label()),
+                _ => when,
+            };
             p.text(pos2(f.view.left() + f.pad, y), Align2::LEFT_TOP, &a.name, w::font_bold(24.0 * s), f.t.text);
             paint::line(&p, pos2(f.view.left() + f.pad, y + 34.0 * s), Align2::LEFT_TOP, &format!("{desc}   ·   {when}"), w::font(19.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
         } else {
@@ -1318,52 +1318,138 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     }
     y += 72.0 * s + 44.0 * s;
     let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
+    let front = front.map(|front| front.map(|front| {
+        let (featured, sections) = &*front;
+        let ids: Vec<AppId> = featured.iter().chain(sections.iter().flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
+        let ratings: std::collections::HashMap<AppId, Rating> = with_store(f.app, f.actions, |st, _| st.ratings_of(&ids)).unwrap_or_default();
+        (front, ratings)
+    }));
     match front {
-        None => {
-            heading(ui, f, &mut y, t!("Featured"));
-            for i in 0..3 {
-                let r = Rect::from_min_size(pos2(f.view.left() + f.pad + i as f32 * 586.0 * s, y), vec2(560.0 * s, 320.0 * s));
-                paint::skeleton(ui, &f.t, r, paint::radius(10.0 * s));
+        // Tiles whose content rating isn't known yet could disappear once it
+        // is, moving everything after them under the cursor: wait for all.
+        None => store_skeleton(ui, f, &mut y),
+        Some(Ok((_, ratings))) if !ratings_known(&ratings) => store_skeleton(ui, f, &mut y),
+        Some(Err(e)) => store_error(bp, ui, f, &mut y, &i18n::tr_dyn(&e), &[]),
+        Some(Ok((front, ratings))) => match store_tab_outcome(&front.0, &front.1, &ratings) {
+            StoreTab::AllFailed(failed) => store_error(bp, ui, f, &mut y, t!("Connection error"), &failed),
+            StoreTab::AllFiltered => {
+                empty(bp, ui, f, y, icons::SLIDERS, t!("Nothing to show with this filter."), "", None);
+                y += 400.0 * s;
             }
-            y += 400.0 * s;
-        }
-        Some(Err(e)) => {
-            empty(bp, ui, f, y, icons::WARNING, t!("The store couldn't load"), &i18n::tr_dyn(&e), None);
-            y += 400.0 * s;
-        }
-        Some(Ok(front)) => {
-            let (featured, sections) = &*front;
-            let ids: Vec<AppId> = featured.iter().chain(sections.iter().flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
-            let shown: std::collections::HashMap<AppId, Option<bool>> = with_store(f.app, f.actions, |st, _| ids.iter().map(|id| (*id, st.shown(*id))).collect()).unwrap_or_default();
-            let ok = |id: &AppId| shown.get(id).copied().flatten() != Some(false);
-            let featured: Vec<&store::Item> = featured.iter().filter(|i| ok(&i.app_id)).collect();
-            let mut order = 0;
-            if !featured.is_empty() {
-                heading(ui, f, &mut y, t!("Featured"));
-                let tiles = shelf(bp, ui, f, &mut y, "featured", featured.len(), vec2(560.0 * s, 320.0 * s), |i| Id::unique(("bp-feat", i)));
-                for (i, r, hit) in tiles {
-                    store_tile(bp, ui, f, r, &hit, order + i, featured[i], shown.get(&featured[i].app_id).copied().flatten(), true);
+            StoreTab::Tiles { failed } => {
+                y = store_tiles(bp, ui, f, y, &front, &ratings);
+                if !failed.is_empty() {
+                    store_ratings_retry(bp, ui, f, &mut y, &failed);
                 }
-                order += 2;
-                y += 90.0 * s;
             }
-            for sec in sections.iter().filter(|s| !s.items.is_empty()).take(6) {
-                let items: Vec<&store::Item> = sec.items.iter().filter(|i| ok(&i.app_id)).collect();
-                if items.is_empty() {
-                    continue;
-                }
-                heading(ui, f, &mut y, &sec.title);
-                let key = format!("sec-{}", sec.id);
-                let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-sec", &sec.id, i)));
-                for (i, r, hit) in tiles {
-                    store_tile(bp, ui, f, r, &hit, order + i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
-                }
-                order += 1;
-                y += 90.0 * s;
-            }
-        }
+        },
     }
     y - top + 20.0 * s
+}
+
+fn store_tiles(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, mut y: f32, front: &(Vec<store::Item>, Vec<store::Section>), ratings: &std::collections::HashMap<AppId, Rating>) -> f32 {
+    let s = f.s;
+    let shown: std::collections::HashMap<AppId, Option<bool>> = ratings.iter().map(|(id, r)| (*id, r.shown())).collect();
+    let (featured, sections) = front;
+    let ok = |id: &AppId| shown.get(id).copied().flatten() != Some(false);
+    let featured: Vec<&store::Item> = featured.iter().filter(|i| ok(&i.app_id)).collect();
+    let mut order = 0;
+    if !featured.is_empty() {
+        heading(ui, f, &mut y, t!("Featured"));
+        let tiles = shelf(bp, ui, f, &mut y, "featured", featured.len(), vec2(560.0 * s, 320.0 * s), |i| Id::unique(("bp-feat", i)));
+        for (i, r, hit) in tiles {
+            store_tile(bp, ui, f, r, &hit, order + i, featured[i], shown.get(&featured[i].app_id).copied().flatten(), true);
+        }
+        order += 2;
+        y += 90.0 * s;
+    }
+    for sec in sections.iter().filter(|s| !s.items.is_empty()).take(6) {
+        let items: Vec<&store::Item> = sec.items.iter().filter(|i| ok(&i.app_id)).collect();
+        if items.is_empty() {
+            continue;
+        }
+        heading(ui, f, &mut y, &sec.title);
+        let key = format!("sec-{}", sec.id);
+        let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-sec", &sec.id, i)));
+        for (i, r, hit) in tiles {
+            store_tile(bp, ui, f, r, &hit, order + i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
+        }
+        order += 1;
+        y += 90.0 * s;
+    }
+    y
+}
+
+/// Some tiles are left out because their rating couldn't be fetched: say so
+/// and offer to ask again.
+fn store_ratings_retry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, failed: &[AppId]) {
+    let s = f.s;
+    let at = pos2(f.view.left() + f.pad, *y);
+    ui.painter().text(at, Align2::LEFT_TOP, t!("Some games are hidden because their content rating couldn't be loaded."), w::font(21.0 * s), f.t.text_dim);
+    let label = t!("Try again");
+    let width = paint::pill_width(ui, true, label, s);
+    let (_, hit) = button(bp, ui, f, Id::unique("bp-store-ratings-retry"), at + vec2(0.0, 40.0 * s), width, Some(icons::REFRESH), label, Kind::Secondary, None);
+    if hit.activated {
+        with_store(f.app, f.actions, |store, _| store.retry_ratings(failed));
+    }
+    *y += 120.0 * s;
+}
+
+/// Nothing to show: say why and offer to load the store again.
+fn store_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, body: &str, failed: &[AppId]) {
+    if empty(bp, ui, f, *y, icons::WARNING, t!("The store couldn't load"), body, Some((icons::REFRESH, t!("Try again")))) == Some(true) {
+        with_store(f.app, f.actions, |store, _| store.reload_front(failed));
+    }
+    *y += 400.0 * f.s;
+}
+
+fn store_skeleton(ui: &mut Ui, f: &mut Frame, y: &mut f32) {
+    let s = f.s;
+    heading(ui, f, y, t!("Featured"));
+    for i in 0..3 {
+        let r = Rect::from_min_size(pos2(f.view.left() + f.pad + i as f32 * 586.0 * s, *y), vec2(560.0 * s, 320.0 * s));
+        paint::skeleton(ui, &f.t, r, paint::radius(10.0 * s));
+    }
+    *y += 400.0 * s;
+}
+
+fn ratings_known(ratings: &std::collections::HashMap<AppId, Rating>) -> bool {
+    ratings.values().all(|r| *r != Rating::Unknown)
+}
+
+/// What the store tab can show once every rating is known.
+#[derive(Debug, PartialEq)]
+enum StoreTab {
+    /// Some tiles show; `failed` are left out because they couldn't be rated.
+    Tiles { failed: Vec<AppId> },
+    /// The content filter hid every game.
+    AllFiltered,
+    /// No game could be rated.
+    AllFailed(Vec<AppId>),
+}
+
+fn store_tab_outcome(featured: &[store::Item], sections: &[store::Section], ratings: &std::collections::HashMap<AppId, Rating>) -> StoreTab {
+    let shelves = sections.iter().filter(|s| !s.items.is_empty()).take(6);
+    let ids: Vec<AppId> = featured.iter().chain(shelves.flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
+    let failed = failed_ids(&ids, ratings);
+    let any_shown = ids.iter().any(|id| ratings.get(id) == Some(&Rating::Show));
+    match (any_shown, failed.is_empty()) {
+        (true, _) => StoreTab::Tiles { failed },
+        (false, false) => StoreTab::AllFailed(failed),
+        (false, true) => StoreTab::AllFiltered,
+    }
+}
+
+/// The games among `ids` left out because their rating couldn't be fetched,
+/// once each, in order.
+fn failed_ids(ids: &[AppId], ratings: &std::collections::HashMap<AppId, Rating>) -> Vec<AppId> {
+    let mut failed: Vec<AppId> = Vec::new();
+    for id in ids {
+        if ratings.get(id) == Some(&Rating::Failed) && !failed.contains(id) {
+            failed.push(*id);
+        }
+    }
+    failed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1924,7 +2010,8 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         Some(Ok(items)) => {
             let ids: Vec<AppId> = items.iter().map(|i| i.app_id).collect();
-            let shown: std::collections::HashMap<AppId, Option<bool>> = with_store(f.app, f.actions, |st, _| ids.iter().map(|id| (*id, st.shown(*id))).collect()).unwrap_or_default();
+            let ratings = with_store(f.app, f.actions, |st, _| st.ratings_of(&ids)).unwrap_or_default();
+            let shown: std::collections::HashMap<AppId, Option<bool>> = ratings.iter().map(|(id, r)| (*id, r.shown())).collect();
             let items: Vec<&store::Item> = items.iter().filter(|i| shown.get(&i.app_id).copied().flatten() != Some(false)).collect();
             let key = format!("results-{query}");
             let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-result", items[i].app_id)));
@@ -1932,6 +2019,10 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 store_tile(bp, ui, f, r, &hit, i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
             }
             y += 90.0 * s;
+            let failed = failed_ids(&ids, &ratings);
+            if !failed.is_empty() {
+                store_ratings_retry(bp, ui, f, &mut y, &failed);
+            }
         }
     }
     y - top + 20.0 * s
@@ -2616,5 +2707,51 @@ mod compatibility_tests {
         assert_eq!(choices.iter().map(|row| row.0).collect::<Vec<_>>(), [
             None, Some(client::NATIVE), Some(client::DEFAULT_PROTON), Some("proton_10"),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod store_tab_tests {
+    use super::*;
+
+    /// A tile drawn before its content rating is known can vanish once it
+    /// is, shifting every tile after it; the store tab waits for all of them.
+    #[test]
+    fn store_tiles_wait_for_every_content_rating() {
+        let mut ratings: std::collections::HashMap<AppId, Rating> = [(10, Rating::Show), (11, Rating::Unknown), (12, Rating::Filtered), (13, Rating::Failed)].into_iter().collect();
+        assert!(!ratings_known(&ratings));
+        ratings.insert(11, Rating::Show);
+        assert!(ratings_known(&ratings));
+    }
+
+    fn front() -> (Vec<store::Item>, Vec<store::Section>) {
+        let item = |app_id| store::Item { app_id, name: String::new(), header: String::new(), large: None, price: Default::default(), windows: true };
+        (vec![item(1)], vec![store::Section { id: "specials".into(), title: String::new(), items: vec![item(2), item(3)] }])
+    }
+
+    fn outcome(rated: [Rating; 3]) -> StoreTab {
+        let ratings = [1, 2, 3].into_iter().zip(rated).collect();
+        let (featured, sections) = front();
+        store_tab_outcome(&featured, &sections, &ratings)
+    }
+
+    /// A tab the content filter emptied isn't a connection problem; one
+    /// where ratings failed says so, and offers a retry even when some
+    /// tiles still show.
+    #[test]
+    fn store_tab_tells_filtered_games_from_failed_ratings() {
+        use Rating::{Failed, Filtered, Show};
+        assert_eq!(outcome([Filtered, Filtered, Filtered]), StoreTab::AllFiltered);
+        assert_eq!(outcome([Failed, Filtered, Failed]), StoreTab::AllFailed(vec![1, 3]));
+        assert_eq!(outcome([Show, Failed, Filtered]), StoreTab::Tiles { failed: vec![2] });
+        assert_eq!(outcome([Show, Filtered, Show]), StoreTab::Tiles { failed: vec![] });
+    }
+
+    /// Search drops results it couldn't rate; the retry offers exactly those.
+    #[test]
+    fn search_results_offer_a_retry_for_the_games_left_out() {
+        use Rating::{Failed, Filtered, Show};
+        let ratings = [(7, Show), (8, Failed), (9, Filtered), (10, Failed)].into_iter().collect();
+        assert_eq!(failed_ids(&[10, 7, 8, 9, 8], &ratings), [10, 8]);
     }
 }

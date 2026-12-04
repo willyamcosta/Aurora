@@ -143,6 +143,34 @@ pub enum TexOp {
     Free(u64),
 }
 
+/// What `ISteamUtils::IsOverlayEnabled` answers. Games ask before opening
+/// a Steam page, a profile or the invite list in the overlay, and open the
+/// browser (or nothing) when it says no.
+pub fn enabled_for_game() -> bool {
+    let off = std::env::var_os("STEAMINRUST_NO_INGAME_OVERLAY").is_some() || std::env::var("AURORA_DISABLE_OVERLAY").ok().as_deref() == Some("1");
+    can_draw(off, crate::ipc::target().map(|(pipe, _)| pipe).as_deref())
+}
+
+/// Aurora draws the overlay unless it's off for this launch or the app has no
+/// overlay socket (an older app reached over loopback by a Proton game).
+fn can_draw(off: bool, pipe: Option<&str>) -> bool {
+    !off && pipe.is_some_and(|p| !(p.starts_with("tcp:") && !p.contains('/')))
+}
+
+#[cfg(test)]
+mod enabled_tests {
+    use super::can_draw;
+
+    #[test]
+    fn games_hear_the_overlay_is_on_only_when_aurora_can_draw_it() {
+        assert!(can_draw(false, Some("tcp:127.0.0.1:4000/5000")));
+        assert!(can_draw(false, Some(r"\\.\pipe\aurora")));
+        assert!(!can_draw(true, Some("tcp:127.0.0.1:4000/5000")));
+        assert!(!can_draw(false, Some("tcp:127.0.0.1:4000")));
+        assert!(!can_draw(false, None));
+    }
+}
+
 /// Start the overlay for a game Aurora started (once per process).
 pub fn start() {
     #[cfg(windows)]

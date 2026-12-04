@@ -141,7 +141,7 @@ impl Cdn {
         // Stable: unmeasured servers keep their place after the measured ones.
         servers.sort_by(|a, b| b.1.total_cmp(&a.1));
         if servers[0].0.host != leader {
-            tracing::info!("fastest content server now {} ({:.1} MB/s)", servers[0].0.host, servers[0].1 / 1_048_576.0);
+            tracing::debug!("fastest content server now {} ({:.1} MB/s)", servers[0].0.host, servers[0].1 / 1_048_576.0);
         }
     }
 

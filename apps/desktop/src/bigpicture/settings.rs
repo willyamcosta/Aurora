@@ -317,31 +317,22 @@ fn library_name(v: u8) -> &'static str {
 }
 
 fn start_storage_probe(f: &Frame, ctx: egui::Context) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
-    let libraries = f.app.local.libraries.clone();
-    let game_stats: Vec<(PathBuf, u64)> = f
+    let libraries: Vec<(PathBuf, crate::builtin::InstallSummary)> = f
         .app
         .local
-        .games
+        .libraries
         .iter()
-        .map(|g| (g.library.clone(), g.size_on_disk))
+        .map(|lib| (lib.clone(), crate::builtin::install_summary(&f.app.state, &f.app.local, Some(lib))))
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
     f.app._rt.spawn_blocking(move || {
         let mut entries = Vec::with_capacity(libraries.len());
-        for lib in libraries {
-            let mut games = 0usize;
-            let mut used_bytes = 0u64;
-            for (g_lib, size) in &game_stats {
-                if *g_lib == lib {
-                    games += 1;
-                    used_bytes = used_bytes.saturating_add(*size);
-                }
-            }
+        for (lib, installed) in libraries {
             entries.push(StorageEntry {
                 free_bytes: local::manage::available_space(&lib),
                 path: lib,
-                games,
-                used_bytes,
+                games: installed.games,
+                used_bytes: installed.bytes,
             });
         }
         let cache = crate::image_cache::size();

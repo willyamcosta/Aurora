@@ -28,6 +28,8 @@ pub struct Session {
     size: (u32, u32),
     /// What the DLL last heard: overlay open (it has the input).
     pub game_open: bool,
+    /// The game says the system cursor shows over the open overlay.
+    pub os_cursor: bool,
     events: Vec<Event>,
     modifiers: Modifiers,
     started: Instant,
@@ -67,6 +69,7 @@ impl Session {
             ctx,
             size,
             game_open: false,
+            os_cursor: false,
             events: Vec::new(),
             modifiers: Modifiers::default(),
             started: Instant::now(),
@@ -139,6 +142,10 @@ impl Session {
                         res.screenshot_rgb = Some((w, h, rgb));
                         self.wake_now();
                     }
+                }
+                Ok(FromGame::CursorShown(shown)) => {
+                    self.os_cursor = shown;
+                    self.wake_now();
                 }
                 Ok(FromGame::Hello { .. }) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => return res,

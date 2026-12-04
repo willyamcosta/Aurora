@@ -157,6 +157,7 @@ fn pick_partner(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, d: &mut TradeDialog) {
             let av = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(28.0, 28.0));
             w::image_or_skeleton(ui, t, av, &art::avatar(f.avatar_hash.as_deref()), CornerRadius::same(4));
             ui.painter().text(pos2(av.right() + 10.0, r.center().y), Align2::LEFT_CENTER, &f.name, w::font_medium(13.5), t.text);
+            crate::friend_game::page_context_menu(&resp, t, ctx, f);
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 d.partner = Some((f.steam_id, f.name.clone(), None));
             }

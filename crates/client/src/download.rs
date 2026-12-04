@@ -81,6 +81,24 @@ pub fn pick_depots<'a>(app: &'a OwnedApp, owned: &HashSet<AppId>, req: &InstallR
     out
 }
 
+/// What the depots [`pick_depots`] chooses cost, on the request's branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InstallSizes {
+    /// Compressed bytes fetched from the CDN; unknown when any picked depot
+    /// lacks PICS's "download" size, so a partial sum never shows as the total.
+    pub download: Option<u64>,
+    /// Bytes the unpacked files take on disk.
+    pub disk: u64,
+}
+
+pub fn install_sizes(app: &OwnedApp, owned: &HashSet<AppId>, req: &InstallRequest, installed: &HashSet<u32>) -> InstallSizes {
+    let depots = pick_depots(app, owned, req, installed);
+    InstallSizes {
+        download: depots.iter().map(|d| d.download_size(&req.branch)).sum(),
+        disk: depots.iter().filter_map(|d| d.manifest(&req.branch)).map(|m| m.1).sum(),
+    }
+}
+
 pub async fn content_servers(conn: &Connection, cell_id: u32) -> Result<Vec<depot::Server>, String> {
     let r: CContentServerDirectoryGetServersForSteamPipeResponse = conn
         .call(
@@ -308,7 +326,10 @@ pub async fn run(
         Ok(r) => r,
         Err(depot::Error::Cancelled) => {
             // Unfinished files are reserved at full size: give the space back.
-            remove_unfinished(&req, &dir, fresh);
+            let freed = remove_unfinished(&req, &dir, fresh);
+            if !fresh {
+                tracing::info!("download cancelled: removed {:.1} MB of unfinished files in {}", freed as f64 / 1_048_576.0, dir.display());
+            }
             // An update that was adding depots (e.g. DLC): undo those too,
             // finished files included, so the game is as it was.
             let added: Vec<&depot::Manifest> = manifests.iter().filter(|m| !on_disk.contains(&m.depot)).collect();
@@ -321,7 +342,10 @@ pub async fn run(
     };
 
     // Leftovers of earlier interrupted attempts are junk once it's complete.
-    remove_unfinished(&req, &dir, false);
+    let freed = remove_unfinished(&req, &dir, false);
+    if freed > 0 {
+        tracing::info!("removed {:.1} MB of unfinished files left by an earlier attempt in {}", freed as f64 / 1_048_576.0, dir.display());
+    }
     if !dropped.is_empty() {
         remove_dropped(&req, &dir, &dropped, &manifests);
     }
@@ -384,58 +408,60 @@ fn remove_added(req: &InstallRequest, dir: &Path, added: &[&depot::Manifest], be
     tracing::info!("cancelled: removed {removed} files of depots this update was adding");
 }
 
-/// After a cancelled download: delete the folder of a new install, or just
-/// the unfinished `*.sirpart` files of an update (the game stays playable).
-fn remove_unfinished(req: &InstallRequest, dir: &Path, fresh: bool) {
+/// Delete the folder of a new install, or just the unfinished `*.sirpart`
+/// files of an update (the game stays playable). Returns the disk space the
+/// removed files took (shared extents, e.g. reflinks, may stay allocated). Runs after a cancel and after every finished
+/// install, so it logs only what it did, not why.
+fn remove_unfinished(req: &InstallRequest, dir: &Path, fresh: bool) -> u64 {
     // Only ever inside <library>/steamapps/common/<game>.
     let common = req.library.join("steamapps").join("common");
     if let Err(e) = local::validate_common_child(&common, dir) {
-        tracing::warn!("cancelled: {e}");
-        return;
+        tracing::warn!("unfinished files: {e}");
+        return 0;
     }
     let Ok(common_meta) = std::fs::symlink_metadata(&common) else {
-        return;
+        return 0;
     };
     if local::is_symlink_or_reparse(&common_meta) || !common_meta.is_dir() {
-        tracing::warn!("cancelled: refusing symlink or non-directory {}", common.display());
-        return;
+        tracing::warn!("unfinished files: refusing symlink or non-directory {}", common.display());
+        return 0;
     }
     let dir_meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
         Err(e) => {
-            tracing::warn!("cancelled: couldn't inspect {}: {e}", dir.display());
-            return;
+            tracing::warn!("unfinished files: couldn't inspect {}: {e}", dir.display());
+            return 0;
         }
     };
     if local::is_symlink_or_reparse(&dir_meta) {
         if fresh {
             match local::unlink_symlink_or_junction(dir, &dir_meta) {
-                Ok(()) => tracing::info!("cancelled: unlinked symlink {}", dir.display()),
-                Err(e) => tracing::warn!("cancelled: couldn't unlink {}: {e}", dir.display()),
+                Ok(()) => tracing::info!("removed the new install's symlink {}", dir.display()),
+                Err(e) => tracing::warn!("unfinished files: couldn't unlink {}: {e}", dir.display()),
             }
         } else {
-            tracing::warn!("cancelled: refusing to walk symlink {}", dir.display());
+            tracing::warn!("unfinished files: refusing to walk symlink {}", dir.display());
         }
-        return;
+        return 0;
     }
     if !dir_meta.is_dir() {
-        return;
+        return 0;
     }
     let (Ok(canon_common), Ok(canon_dir)) = (common.canonicalize(), dir.canonicalize()) else {
-        tracing::warn!("cancelled: couldn't canonicalize {}", dir.display());
-        return;
+        tracing::warn!("unfinished files: couldn't canonicalize {}", dir.display());
+        return 0;
     };
     if canon_dir == canon_common || canon_dir.parent() != Some(canon_common.as_path()) {
-        tracing::warn!("cancelled: refusing {} outside {}", dir.display(), common.display());
-        return;
+        tracing::warn!("unfinished files: refusing {} outside {}", dir.display(), common.display());
+        return 0;
     }
     if fresh {
         match std::fs::remove_dir_all(dir) {
-            Ok(()) => tracing::info!("cancelled: removed {}", dir.display()),
-            Err(e) => tracing::warn!("cancelled: couldn't remove {}: {e}", dir.display()),
+            Ok(()) => tracing::info!("removed the unfinished new install {}", dir.display()),
+            Err(e) => tracing::warn!("unfinished files: couldn't remove {}: {e}", dir.display()),
         }
-        return;
+        return 0;
     }
     let mut stack = vec![dir.to_path_buf()];
     let mut freed = 0u64;
@@ -454,12 +480,26 @@ fn remove_unfinished(req: &InstallRequest, dir: &Path, fresh: bool) {
             if em.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|x| x == "sirpart") {
-                freed += em.len();
-                let _ = std::fs::remove_file(&path);
+                if std::fs::remove_file(&path).is_ok() {
+                    freed += allocated_bytes(&em);
+                }
             }
         }
     }
-    tracing::info!("cancelled: removed {} MB of unfinished files in {}", freed / 1_048_576, dir.display());
+    freed
+}
+
+/// Disk space a file takes: unfinished files are reserved sparse, so their
+/// length can be far more than what removing them gives back.
+fn allocated_bytes(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::MetadataExt::blocks(meta) * 512
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -584,6 +624,45 @@ mod tests {
         assert_eq!(platform_for(&app, &req, &installed), "windows");
         assert!(has_build(&app, "linux") && has_build(&app, "windows") && !has_build(&app, "macos"));
     }
+
+    #[test]
+    fn install_sizes_count_only_the_picked_depots() {
+        let d = |id, os: &str, arch: &str, lang: &str, dlc: Option<u32>, (disk, download): (u64, u64)| model::DepotInfo {
+            id,
+            os: os.into(),
+            arch: arch.into(),
+            language: lang.into(),
+            dlc_app: dlc,
+            manifests: vec![("public".into(), 1, disk), ("beta".into(), 2, disk * 2)],
+            download_sizes: vec![("public".into(), download), ("beta".into(), download * 2)],
+            ..Default::default()
+        };
+        let app = OwnedApp {
+            app_id: 10,
+            depots: vec![
+                d(11, "windows", "64", "", None, (1000, 300)),
+                d(12, "windows", "32", "", None, (900, 250)),
+                d(13, "linux", "", "", None, (800, 200)),
+                d(14, "", "", "german", None, (50, 20)),
+                d(15, "", "", "english", None, (40, 10)),
+                d(16, "windows", "", "", Some(99), (100, 30)),
+                d(17, "windows", "", "", Some(98), (70, 5)),
+            ],
+            ..Default::default()
+        };
+        let owned: HashSet<AppId> = [99].into_iter().collect();
+        let req = InstallRequest { app_id: 10, library: ".".into(), steam_root: ".".into(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: "windows".into() };
+        // 64-bit Windows, English, owned DLC 99; not 32-bit, Linux, German or unowned DLC 98.
+        assert_eq!(install_sizes(&app, &owned, &req, &HashSet::new()), InstallSizes { download: Some(340), disk: 1140 });
+        let beta = InstallRequest { branch: "beta".into(), skip_dlc: vec![99], ..req.clone() };
+        assert_eq!(install_sizes(&app, &owned, &beta, &HashSet::new()), InstallSizes { download: Some(620), disk: 2080 });
+        let linux = InstallRequest { platform: "linux".into(), ..req.clone() };
+        assert_eq!(install_sizes(&app, &owned, &linux, &HashSet::new()), InstallSizes { download: Some(210), disk: 840 });
+        // A depot without a known download size leaves the total unknown rather than short.
+        let mut old = app.clone();
+        old.depots[0].download_sizes.clear();
+        assert_eq!(install_sizes(&old, &owned, &req, &HashSet::new()).download, None);
+    }
 }
 
 #[cfg(test)]
@@ -660,7 +739,8 @@ mod cancel_tests {
         std::fs::write(game.join("data").join("big.pak.sirpart"), b"half").unwrap();
         let req = InstallRequest { app_id: 1, library: lib.clone(), steam_root: lib.clone(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new() };
         // An update: the finished file stays, the unfinished one goes.
-        remove_unfinished(&req, &game, false);
+        let part = std::fs::metadata(game.join("data").join("big.pak.sirpart")).unwrap();
+        assert_eq!(remove_unfinished(&req, &game, false), allocated_bytes(&part), "reports the space the removed files took");
         assert!(game.join("game.exe").exists());
         assert!(!game.join("data").join("big.pak.sirpart").exists());
         // A new install: the whole folder goes.
@@ -671,6 +751,24 @@ mod cancel_tests {
         std::fs::create_dir_all(&other).unwrap();
         remove_unfinished(&req, &other, true);
         assert!(other.exists());
+        let _ = std::fs::remove_dir_all(lib);
+    }
+
+    /// A file that couldn't be removed freed nothing.
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_counts_only_files_it_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let lib = std::env::temp_dir().join(format!("sir-cancel-locked-{}", std::process::id()));
+        let data = lib.join("steamapps").join("common").join("Game").join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("big.pak.sirpart"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let req = InstallRequest { app_id: 1, library: lib.clone(), steam_root: lib.clone(), branch: "public".into(), language: "english".into(), skip_dlc: vec![], add_dlc: vec![], platform: String::new() };
+        let freed = remove_unfinished(&req, &data.parent().unwrap().to_path_buf(), false);
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(data.join("big.pak.sirpart").exists());
+        assert_eq!(freed, 0);
         let _ = std::fs::remove_dir_all(lib);
     }
 

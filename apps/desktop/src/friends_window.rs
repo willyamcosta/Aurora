@@ -46,7 +46,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         .with_min_inner_size([300.0, 420.0])
         .with_decorations(false)
         .with_icon(std::sync::Arc::new(ui::brand::window_icon(64)));
-    let viewport = egui::ViewportId::from_hash_of("friends-window");
+    let viewport = viewport_id();
     if !ctx.embed_viewports() {
         let ptr = AppPtr(app);
         ctx.show_viewport_deferred(viewport, builder, move |ui, _| {
@@ -117,7 +117,7 @@ fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let ctx = ui.ctx().clone();
     crate::chrome::border(&ctx, &t);
     crate::shell::friend_dialogs(app, &ctx);
-    group_chat::modals(&ctx, &t, &app.state, &app.client, &mut app.friends_window.group_ui);
+    group_chat::modals(&ctx, &t, &app.state, &app.client, &mut app.friends_window.group_ui, actions);
     crate::builtin::chat_render::show_lightbox(&ctx, &t);
 }
 
@@ -193,7 +193,8 @@ fn chat(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, id: SteamId)
                 app.friends_window.chat = None;
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                w::avatar(ui, &t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(crate::shell::status_color(&t, &p)));
+                let avatar = w::avatar(ui, &t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(crate::shell::status_color(&t, &p)));
+                avatar.context_menu(|ui| crate::shell::friend_menu(app, ui, &t, &p, actions));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(egui::Label::new(w::text_semibold(p.display_name(), 15.0, t.text)).truncate());
@@ -235,4 +236,9 @@ fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group
     ui.separator();
     let h = ui.available_height();
     group_chat::group_view(ui, &t, &app.state, &app.client, group_id, &mut app.friends_window.group_ui, actions, false, h);
+}
+
+/// The Friends & Chat window's viewport.
+pub(crate) fn viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("friends-window")
 }

@@ -570,6 +570,8 @@ fn friend_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, f: &PageFriend) {
     let lr = Rect::from_center_size(pos2(r.right() - 20.0, r.center().y), vec2(34.0, 34.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lr).layout(Layout::left_to_right(Align::Center)));
     if f.level > 0 { level_badge(&mut child, t, f.level); }
+    let persona = ctx.state.persona(f.steam_id);
+    crate::friend_game::page_context_menu(&resp, t, ctx, &persona);
     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         ctx.navigate("profile", Some(f.steam_id.to_string()));
     }

@@ -134,7 +134,7 @@ impl Extension for Community {
                     Some(ChatTarget::Friend(id)) => Some(id),
                     _ => None,
                 };
-                if let Some(id) = friend_list(ui, &t, ctx.state, &self.filter, sel_friend) {
+                if let Some(id) = friend_list(ui, &t, ctx.state, &self.filter, sel_friend, &mut actions) {
                     self.selected = Some(ChatTarget::Friend(id));
                 }
             });
@@ -144,10 +144,10 @@ impl Extension for Community {
             Some(ChatTarget::Group(gid)) => self.group_conversation(ui, &t, ctx, gid, &mut actions),
             None => self.overview(ui, &t, ctx),
         });
+        group_chat::modals(ui.ctx(), &t, ctx.state, &client_of(ctx), &mut self.group_ui, &mut actions);
         for a in actions {
             ctx.act(a);
         }
-        group_chat::modals(ui.ctx(), &t, ctx.state, &client_of(ctx), &mut self.group_ui);
     }
 }
 
@@ -197,7 +197,8 @@ impl Community {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 44.0, Some(crate::shell::status_color(t, &p)));
+                let avatar = w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 44.0, Some(crate::shell::status_color(t, &p)));
+                crate::friend_game::page_context_menu(&avatar, t, ctx, &p);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.add_space(3.0);
@@ -225,7 +226,7 @@ impl Community {
         ui.painter().hline(rect.x_range(), ui.cursor().top(), Stroke::new(1.0, t.border));
         egui::Frame::new().inner_margin(Margin::symmetric(24, 12)).show(ui, |ui| {
             let h = ui.available_height();
-            if let Some(a) = chat_body(ui, t, ctx.state, &client_of(ctx), id, &mut self.input, h, false) {
+            for a in chat_body(ui, t, ctx.state, &client_of(ctx), id, &mut self.input, h, false) {
                 ctx.act(a);
             }
         });
@@ -318,12 +319,22 @@ pub(super) fn chat_attachment_menu(ui: &mut Ui, t: &Theme, client: &impl Sender,
     }
 }
 
+/// The message box's width in a composer row: what is left after its two
+/// buttons (attachments, send), measured from the theme. A guess (80px)
+/// fell short with taller native controls, and the row's overflow made
+/// resizable windows (the overlay's chat) grow every frame.
+pub(super) fn composer_text_width(ui: &Ui, t: &Theme) -> f32 {
+    let buttons = 2.0 * (w::icon_button_size(t) + ui.spacing().item_spacing.x);
+    (ui.available_width() - buttons).max(0.0)
+}
+
 /// Message list plus composer. Used by Community, the Friends window and
 /// the overlay. Returns a game invite the user chose to join.
-pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, input: &mut String, height: f32, in_overlay: bool) -> Option<Action> {
+pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, input: &mut String, height: f32, in_overlay: bool) -> Vec<Action> {
     let empty = Vec::new();
     let msgs = state.chats.get(&friend).unwrap_or(&empty);
     let mut join = None;
+    let mut menu_actions = Vec::new();
     // The messages get exactly what the composer (measured last frame)
     // leaves, so the whole thing never needs more than `height`. Inside a
     // resizable window, needing even a little more made it grow every frame.
@@ -349,11 +360,12 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
                 if new_group {
                     ui.add_space(10.0);
                     let p = state.persona(m.from);
-                    let name = if p.name.is_empty() { t!("You").to_string() } else { p.name };
+                    let name = if p.name.is_empty() { t!("You").to_string() } else { p.name.clone() };
                     let color = if m.from == state.steam_id { t.accent } else { t.text };
-                    chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
+                    let avatar = chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
                         message(ui, t, state, client, m, &mut join);
                     });
+                    crate::friend_game::context_menu(&avatar, t, state, &p, &mut menu_actions);
                 } else {
                     chat_message_continuation(ui, |ui| {
                         message(ui, t, state, client, m, &mut join);
@@ -381,7 +393,7 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
                         .hint_text(w::text(t!("Message {name}", name = state.persona(friend).name), 14.0, t.text_faint))
                         .font(w::font(14.5))
                         .frame(egui::Frame::NONE)
-                        .desired_width((ui.available_width() - 80.0).max(0.0)),
+                        .desired_width(composer_text_width(ui, t)),
                 ).with_edit_menu();
                 if input.len() > before && before == 0 {
                     client.send(Command::Typing { to: friend });
@@ -401,7 +413,8 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
         ui.data_mut(|d| d.insert_temp(composer_id, measured));
         ui.ctx().request_repaint();
     }
-    join
+    menu_actions.extend(join);
+    menu_actions
 }
 
 const CHAT_AVATAR_SIZE: i8 = 34;
@@ -413,10 +426,10 @@ pub(super) fn chat_message_group(
     avatar_hash: Option<&str>,
     (name, color, time): (String, egui::Color32, u64),
     body: impl FnOnce(&mut Ui),
-) {
+) -> egui::Response {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = f32::from(CHAT_AVATAR_GAP);
-        w::avatar(ui, t, &art::avatar(avatar_hash), f32::from(CHAT_AVATAR_SIZE), None);
+        let avatar = w::avatar(ui, t, &art::avatar(avatar_hash), f32::from(CHAT_AVATAR_SIZE), None);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             egui::Frame::new().inner_margin(Margin { top: 2, ..Margin::ZERO }).show(ui, |ui| {
@@ -428,7 +441,8 @@ pub(super) fn chat_message_group(
             });
             body(ui);
         });
-    });
+        avatar
+    }).inner
 }
 
 pub(super) fn chat_message_continuation(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
@@ -494,7 +508,9 @@ pub(crate) fn format_time(unix: u64) -> String {
 }
 
 /// Compact friend list for the Community sidebar.
-fn friend_list(ui: &mut Ui, t: &Theme, state: &State, filter: &str, selected: Option<SteamId>) -> Option<SteamId> {
+fn friend_list(ui: &mut Ui, t: &Theme, state: &State, filter: &str, selected: Option<SteamId>, actions: &mut Vec<Action>) -> Option<SteamId> {
+    let menu_id = egui::Id::unique("community-friend-menu-open");
+    let previous_menu_open = ui.data(|data| data.get_temp::<bool>(menu_id)).unwrap_or(false);
     let f = filter.to_lowercase();
     let mut list = state.friend_list();
     list.retain(|p| f.is_empty() || p.name.to_lowercase().contains(&f));
@@ -504,46 +520,57 @@ fn friend_list(ui: &mut Ui, t: &Theme, state: &State, filter: &str, selected: Op
         (unread == 0, !p.in_game(), p.state == PersonaState::Offline, p.name.to_lowercase())
     });
     let mut clicked = None;
+    let mut menu_open = false;
     egui::ScrollArea::vertical().id_salt("community-list").auto_shrink([false, false]).show(ui, |ui| {
         if list.is_empty() {
             ui.label(w::text(t!("No friends to show"), 13.0, t.text_faint));
         }
         for p in &list {
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
-            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
-            if selected == Some(p.steam_id) {
-                ui.painter().rect_filled(rect, t.corner_small(), t.surface_hover);
-            } else if hover > 0.0 {
-                ui.painter().rect_filled(rect, t.corner_small(), w::mix(egui::Color32::TRANSPARENT, t.surface, hover));
-            }
-            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 6.0))).layout(Layout::left_to_right(Align::Center)));
-            w::avatar(&mut c, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(crate::shell::status_color(t, p)));
-            c.add_space(8.0);
-            c.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.add_space(2.0);
-                let off = p.state == PersonaState::Offline;
-                ui.add(egui::Label::new(w::text_medium(&p.name, 14.0, if off { t.text_faint } else { t.text })).truncate());
-                let status = if state.is_typing(p.steam_id) {
-                    "typing…".to_string()
-                } else if let Some(m) = state.chats.get(&p.steam_id).and_then(|c| c.last()) {
-                    super::chat_render::toast_preview(&m.text, &m.media)
-                } else {
-                    crate::shell::status_text(state, p)
-                };
-                ui.add(egui::Label::new(w::text(status, 12.0, t.text_dim)).truncate());
-            });
-            if let Some(n) = state.unread.get(&p.steam_id).filter(|n| **n > 0) {
-                let cc = rect.right_center() - vec2(16.0, 0.0);
-                ui.painter().circle_filled(cc, 9.0, t.accent);
-                ui.painter().text(cc, egui::Align2::CENTER_CENTER, n.min(&99).to_string(), w::font_bold(10.0), t.on_accent);
-            }
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let (_, row_clicked, row_menu_open) = community_friend_row(ui, t, state, p, selected, actions);
+            menu_open |= row_menu_open;
+            if row_clicked && !previous_menu_open {
                 clicked = Some(p.steam_id);
             }
         }
     });
+    ui.data_mut(|data| data.insert_temp(menu_id, menu_open));
     clicked
+}
+
+fn community_friend_row(ui: &mut Ui, t: &Theme, state: &State, p: &model::Persona, selected: Option<SteamId>, actions: &mut Vec<Action>) -> (Rect, bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
+    if selected == Some(p.steam_id) {
+        ui.painter().rect_filled(rect, t.corner_small(), t.surface_hover);
+    } else if hover > 0.0 {
+        ui.painter().rect_filled(rect, t.corner_small(), w::mix(egui::Color32::TRANSPARENT, t.surface, hover));
+    }
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 6.0))).layout(Layout::left_to_right(Align::Center)));
+    w::avatar(&mut c, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(crate::shell::status_color(t, p)));
+    c.add_space(8.0);
+    c.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.add_space(2.0);
+        let off = p.state == PersonaState::Offline;
+        ui.add(egui::Label::new(w::text_medium(&p.name, 14.0, if off { t.text_faint } else { t.text })).truncate());
+        let status = if state.is_typing(p.steam_id) {
+            "typing…".to_string()
+        } else if let Some(m) = state.chats.get(&p.steam_id).and_then(|c| c.last()) {
+            super::chat_render::toast_preview(&m.text, &m.media)
+        } else {
+            crate::shell::status_text(state, p)
+        };
+        ui.add(egui::Label::new(w::text(status, 12.0, t.text_dim)).truncate());
+    });
+    if let Some(n) = state.unread.get(&p.steam_id).filter(|n| **n > 0) {
+        let cc = rect.right_center() - vec2(16.0, 0.0);
+        ui.painter().circle_filled(cc, 9.0, t.accent);
+        ui.painter().text(cc, egui::Align2::CENTER_CENTER, n.min(&99).to_string(), w::font_bold(10.0), t.on_accent);
+    }
+    crate::friend_game::context_menu(&resp, t, state, p, actions);
+    let menu_open = resp.context_menu_opened();
+    let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    (rect, clicked, menu_open)
 }
 
 impl Community {
@@ -760,13 +787,10 @@ impl Community {
             ctx.act(Action::OpenChat(p.steam_id));
         }
         resp.context_menu(|ui| {
-            if ui.button(format!("{}   {}", icons::CHAT, t!("Send a message"))).clicked() {
-                ctx.act(Action::OpenChat(p.steam_id));
-                ui.close();
-            }
-            if ui.button(format!("{}   {}", icons::USER_CIRCLE, t!("View profile"))).clicked() {
-                ctx.navigate("profile", Some(p.steam_id.to_string()));
-                ui.close();
+            let mut actions = Vec::new();
+            crate::friend_game::avatar_menu(ui, t, ctx.state, p, &mut actions);
+            for action in actions {
+                ctx.act(action);
             }
             if ui.button(format!("{}   {}", icons::BACKPACK, t!("Inventory"))).clicked() {
                 ctx.navigate("inventory", Some(p.steam_id.to_string()));
@@ -978,7 +1002,8 @@ impl Community {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        w::avatar(ui, t, &avatar, 36.0, None);
+                        let response = w::avatar(ui, t, &avatar, 36.0, None);
+                        crate::friend_game::page_context_menu(&response, t, ctx, &p);
                         ui.add_space(6.0);
                         ui.vertical(|ui| {
                             ui.label(w::text_semibold(display, 13.5, t.text));
@@ -1028,6 +1053,66 @@ fn parse_friend(input: &str) -> Option<SteamId> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn secondary_click_on_community_friend_opens_menu() {
+        let ctx = egui::Context::default();
+        let t = Theme::default();
+        let mut state = State::default();
+        let friend = model::Persona { steam_id: 7, name: "Friend".into(), ..Default::default() };
+        state.friends.insert(friend.steam_id, model::Relationship::Friend);
+        let mut pos = pos2(100.0, 35.0);
+        let mut menu_open = false;
+        for frame in 0..4 {
+            let events = match frame {
+                1 => vec![egui::Event::PointerMoved(pos)],
+                2 | 3 => vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: frame == 2,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                _ => Vec::new(),
+            };
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0))), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let (rect, _, open) = community_friend_row(ui, &t, &state, &friend, None, &mut Vec::new());
+                    pos = rect.min + vec2(100.0, 25.0);
+                    menu_open = open;
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert!(menu_open, "right-clicking the Community friend must open its menu");
+    }
+
+    #[test]
+    fn clicking_friend_menu_does_not_select_a_row_behind_it() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let mut state = State::default();
+        for id in 1..=4 {
+            state.personas.insert(id, model::Persona { steam_id: id, name: format!("Friend {id}"), ..Default::default() });
+            state.friends.insert(id, model::Relationship::Friend);
+        }
+        let mut selected = None;
+        for frame in 0..6 {
+            let pos = if frame < 4 { pos2(100.0, 33.0) } else { pos2(160.0, 120.0) };
+            let events = match frame {
+                1 => vec![egui::Event::PointerMoved(pos)],
+                2 | 3 => vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: frame == 2, modifiers: egui::Modifiers::NONE }],
+                4 | 5 => vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: frame == 4, modifiers: egui::Modifiers::NONE }],
+                _ => Vec::new(),
+            };
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0))), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    selected = friend_list(ui, &theme, &state, "", None, &mut Vec::new());
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(selected, None);
+    }
+
     struct NoSend;
     impl Sender for NoSend {
         fn send(&self, _: Command) {}
@@ -1056,17 +1141,57 @@ mod tests {
         }
     }
 
-    /// The chat inside a resizable window (like the overlay's) must keep the
-    /// window's size; it used to grow a little every frame.
+    fn painted(out: &egui::FullOutput, text: &str) -> bool {
+        out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains(text)))
+    }
+
+    /// A message that arrives while you're reading the newest ones shows up
+    /// without scrolling, like Steam.
     #[test]
-    fn chat_keeps_window_size() {
+    fn a_new_message_is_shown_without_scrolling() {
         let ctx = egui::Context::default();
         let t = Theme::default();
         let mut state = State::default();
         let friend: SteamId = 76561197960287930;
+        let msg = |i: u64, text: String| model::ChatMessage { friend, from: friend, text, time: 1_700_000_000 + i * 600, invite: None, group_invite: None, media: Vec::new() };
+        state.chats.insert(friend, (0..40).map(|i| msg(i, format!("message {i}"))).collect());
+        let mut input = String::new();
+        let mut shown = false;
+        for frame in 0..30 {
+            if frame == 15 {
+                state.apply(&client::Event::Message(msg(41, "the newest one".into())));
+            }
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 500.0))), time: Some(frame as f64 / 60.0), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let h = ui.available_height();
+                    let _ = chat_body(ui, &t, &state, &NoSend, friend, &mut input, h, false);
+                });
+            });
+            shown = painted(&out, "the newest one");
+            out.textures_delta.clear();
+        }
+        assert!(shown, "the new message is below the visible part of the chat");
+    }
+
+    /// The chat inside a resizable window (like the overlay's) must keep the
+    /// window's size; it used to grow a little every frame.
+    #[test]
+    fn chat_keeps_window_size() {
+        // Adwaita's controls are taller than the default theme's: the
+        // composer's buttons overflowed a guessed width only there.
+        for t in [Theme::default(), Theme::adwaita(false)] {
+            assert_chat_keeps_window_size(t);
+        }
+    }
+
+    fn assert_chat_keeps_window_size(t: Theme) {
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let friend: SteamId = 76561197960287930;
         state.chats.insert(friend, (0..30).map(|i| model::ChatMessage { friend, from: friend, text: format!("message {i}"), time: 1_700_000_000 + i * 600, invite: (i % 7 == 0).then(|| model::GameInvite { app_id: 477160, connect: "+connect_lobby 1".into() }), group_invite: None, media: Vec::new() }).collect());
         let mut input = String::new();
-        let mut heights = Vec::new();
+        let mut sizes = Vec::new();
         for frame in 0..40 {
             let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))), time: Some(frame as f64 / 60.0), ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
@@ -1085,11 +1210,11 @@ mod tests {
                         let h = ui.available_height();
                         let _ = chat_body(ui, &t, &state, &NoSend, friend, &mut input, h, false);
                     });
-                heights.push(r.map(|r| r.response.rect.height()).unwrap_or(0.0));
+                sizes.push(r.map(|r| r.response.rect.size()).unwrap_or_default());
             });
             out.textures_delta.clear();
         }
-        let last = heights[heights.len() - 1];
-        assert!((last - heights[5]).abs() < 0.5, "window grew: {:?}", &heights[..]);
+        let last = sizes[sizes.len() - 1];
+        assert!((last - sizes[5]).length() < 0.5, "window grew: {:?}", &sizes[..]);
     }
 }

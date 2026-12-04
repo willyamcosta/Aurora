@@ -14,7 +14,10 @@
 //! `HTML_BrowserReady_t` handle. All other interfaces and callbacks are
 //! forwarded untouched to Valve's `steamclient.so`.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+
+mod aurora_ipc;
+mod friends_overlay;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -625,7 +628,55 @@ unsafe extern "C" fn my_get_generic(
     unsafe {
         let vt = *(real as *const *const *const c_void);
         let f: GetGenericFn = std::mem::transmute(*vt.add(12));
+        let iface = f(real, user, pipe, ver);
+        redirect_overlay_calls(iface, ver);
+        iface
+    }
+}
+
+/// GetISteamFriends (slot 8 in every ISteamClient version): Valve's object,
+/// with its overlay calls sent to Aurora (see `friends_overlay`).
+unsafe extern "C" fn my_get_friends(self_: *mut c_void, user: i32, pipe: i32, ver: *const c_char) -> *mut c_void {
+    let real = unsafe { real_client(self_) };
+    if real.is_null() {
+        return std::ptr::null_mut();
+    }
+    let friends = unsafe {
+        let vt = *(real as *const *const *const c_void);
+        let f: GetGenericFn = std::mem::transmute(*vt.add(8));
         f(real, user, pipe, ver)
+    };
+    redirect_overlay_calls(friends, ver);
+    friends
+}
+
+/// GetISteamUtils (slot 9 in every ISteamClient version): Valve's object,
+/// saying the overlay is enabled (see `friends_overlay`).
+unsafe extern "C" fn my_get_utils(self_: *mut c_void, pipe: i32, ver: *const c_char) -> *mut c_void {
+    type GetUtilsFn = unsafe extern "C" fn(*mut c_void, i32, *const c_char) -> *mut c_void;
+    let real = unsafe { real_client(self_) };
+    if real.is_null() {
+        return std::ptr::null_mut();
+    }
+    let utils = unsafe {
+        let vt = *(real as *const *const *const c_void);
+        let f: GetUtilsFn = std::mem::transmute(*vt.add(9));
+        f(real, pipe, ver)
+    };
+    redirect_overlay_calls(utils, ver);
+    utils
+}
+
+/// An ISteamFriends or ISteamUtils (by either getter) gets its overlay calls
+/// answered by Aurora, when Aurora started this game.
+fn redirect_overlay_calls(iface: *mut c_void, ver: *const c_char) {
+    if iface.is_null() || ver.is_null() || !aurora_ipc::enabled() {
+        return;
+    }
+    let version = unsafe { CStr::from_ptr(ver) }.to_string_lossy();
+    if let Some(name) = friends_overlay::interface_of(&version) {
+        trace_log(format_args!("{name} {version:?}: overlay calls go to Aurora"));
+        unsafe { friends_overlay::redirect(iface, &version) };
     }
 }
 
@@ -686,8 +737,6 @@ client_thunk!(ct_4, 4);
 client_thunk!(ct_5, 5);
 client_thunk!(ct_6, 6);
 client_thunk!(ct_7, 7);
-client_thunk!(ct_8, 8);
-client_thunk!(ct_9, 9);
 client_thunk!(ct_10, 10);
 client_thunk!(ct_11, 11);
 client_thunk!(ct_13, 13);
@@ -736,8 +785,8 @@ const fn base_client_vtable() -> [*const c_void; 44] {
         ct_5 as *const c_void,
         ct_6 as *const c_void,
         ct_7 as *const c_void,
-        ct_8 as *const c_void,
-        ct_9 as *const c_void,
+        my_get_friends as *const c_void,
+        my_get_utils as *const c_void,
         ct_10 as *const c_void,
         ct_11 as *const c_void,
         my_get_generic as *const c_void,
@@ -1009,8 +1058,61 @@ mod interpose {
         if p.is_null() { None } else { Some(unsafe { std::mem::transmute(p) }) }
     }
 
+    // glibc answers dlsym(RTLD_NEXT, …) and dlsym(RTLD_DEFAULT, …) relative to
+    // its caller (the objects after it; its load group). Calling it from here
+    // made that caller this shim: a library wrapping a function with RTLD_NEXT
+    // got its own wrapper back and recursed. Those lookups (never
+    // steamclient.so's, which go through its handle) jump straight to glibc,
+    // keeping the real caller; the rest go through `shim_dlsym`. x86_64 only,
+    // the one architecture the shim ships for.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+        std::arch::naked_asm!(
+            "cmp rdi, -1",
+            "je 1f",
+            "test rdi, rdi",
+            "jnz 3f",
+            "1:",
+            "mov rax, qword ptr [rip + {real}]",
+            "test rax, rax",
+            "jnz 2f",
+            // Not resolved yet (a .preinit_array caller): resolve, then jump.
+            "push rdi",
+            "push rsi",
+            "sub rsp, 8",
+            "call {resolve}",
+            "add rsp, 8",
+            "pop rsi",
+            "pop rdi",
+            "test rax, rax",
+            "jz 3f",
+            "2:",
+            "jmp rax",
+            "3:",
+            "jmp {shim}",
+            real = sym REAL_DLSYM,
+            resolve = sym resolve_real_dlsym,
+            shim = sym shim_dlsym,
+        )
+    }
+
+    extern "C" fn resolve_real_dlsym() -> *mut c_void {
+        real_dlsym().map_or(std::ptr::null_mut(), |f| f as *mut c_void)
+    }
+
+    /// Resolve glibc's dlsym before anything calls ours.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static RESOLVE_REAL_DLSYM: extern "C" fn() = {
+        extern "C" fn resolve() {
+            let _ = real_dlsym();
+        }
+        resolve
+    };
+
+    unsafe extern "C" fn shim_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
         let Some(next) = real_dlsym() else {
             return std::ptr::null_mut();
         };

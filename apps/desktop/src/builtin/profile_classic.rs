@@ -45,7 +45,7 @@ impl Profile {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_top(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(164.0, 164.0), Sense::hover());
+                            let (r, avatar) = ui.allocate_exact_size(vec2(164.0, 164.0), Sense::click());
                             let img = r.shrink(14.0);
                             let still = art::avatar_full(persona.avatar_hash.as_deref());
                             let avatar_url = info.as_ref().and_then(|i| i.animated_avatar.as_deref()).unwrap_or(&still);
@@ -55,6 +55,7 @@ impl Profile {
                             if let Some(frame) = info.as_ref().and_then(|i| i.avatar_frame.as_deref()) {
                                 w::paint_cover(ui, r, frame, CornerRadius::ZERO);
                             }
+                            crate::friend_game::page_context_menu(&avatar, t, ctx, &persona);
                             ui.add_space(12.0);
                             ui.vertical(|ui| {
                                 ui.add_space(10.0);

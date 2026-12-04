@@ -26,6 +26,11 @@ mod suggest;
 mod micro;
 #[path = "store_points.rs"]
 mod points;
+#[path = "store_home.rs"]
+mod home;
+#[path = "store_ratings.rs"]
+mod ratings;
+pub(crate) use ratings::Rating;
 
 enum Load<T> {
     Loading,
@@ -59,10 +64,15 @@ enum View {
 pub struct Store {
     /// A game's reviews (read, or write your own).
     reviews: Option<super::reviews::ReviewWindow>,
-    /// The personal picks were asked for (once per sign-in).
-    recs_asked: bool,
+    /// The country the personal picks were last asked for with; Steam's
+    /// discovery queues depend on it, so a new country asks again.
+    recs_country: Option<String>,
     /// Personal shelves built from the picks: (picks they came from, shelves).
     recs: Option<(model::StoreRecommendations, Shared<Arc<[Section]>>)>,
+    /// The front page as shown, kept until the store reloads.
+    home_layout: Option<home::HomeLayout>,
+    /// When the front page started waiting for the personal shelves.
+    picks_wait: Option<std::time::Instant>,
     /// A view opened inside the store, to record in Back/Forward history.
     nav_out: Option<Option<String>>,
     /// Set while the app navigates us (Back, Forward, links): don't record again.
@@ -87,9 +97,11 @@ pub struct Store {
     /// (country, language) the caches were loaded with.
     locale: (String, String),
     /// Content descriptors per app, for the mature content filter.
-    ratings: Arc<Mutex<HashMap<AppId, Vec<u32>>>>,
-    ratings_pending: Vec<AppId>,
-    ratings_busy: Arc<Mutex<bool>>,
+    ratings: Arc<Mutex<ratings::RatingBook>>,
+    /// Games whose rating failed, seen by the view drawn this frame.
+    failed_seen: Vec<AppId>,
+    /// The same for the last frame drawn: what the retry notice offers.
+    failed_shown: Vec<AppId>,
     /// Descriptor ids the user chose to hide.
     hidden: std::collections::BTreeSet<u32>,
     /// Mature pages the user chose to view this session.
@@ -158,8 +170,10 @@ impl Store {
     pub fn new(rt: tokio::runtime::Handle, egui: egui::Context) -> Self {
         Self {
             reviews: None,
-            recs_asked: false,
+            recs_country: None,
             recs: None,
+            home_layout: None,
+            picks_wait: None,
             rt,
             egui,
             api: StoreClient::default(),
@@ -172,8 +186,8 @@ impl Store {
             tags_asked: None,
             locale: ("us".into(), "english".into()),
             ratings: Default::default(),
-            ratings_pending: Vec::new(),
-            ratings_busy: Default::default(),
+            failed_seen: Vec::new(),
+            failed_shown: Vec::new(),
             hidden: [3, 4].into_iter().collect(),
             allowed: Default::default(),
             bar_query: String::new(),
@@ -264,6 +278,7 @@ impl Store {
     }
 
     pub(crate) fn retry_details(&mut self, id: AppId) {
+        self.retry_ratings(&[id]);
         let api = self.api.clone();
         let slot = self.fetch(async move { api.refresh_details(id).await.map(Arc::new) });
         self.details.insert(id, slot);
@@ -362,6 +377,9 @@ impl Store {
             self.api = self.api.with_locale(&country, language);
             self.locale = (country, language.to_string());
             self.front = None;
+            self.reset_home();
+            // Built again from the same picks with the new prices by `personal()`.
+            self.recs = None;
             self.details.clear();
             self.browse.clear();
             self.recent.clear();
@@ -369,7 +387,7 @@ impl Store {
             self.query = None;
             self.tv_search = None;
             self.tags = None;
-            self.ratings.lock().unwrap().clear();
+            self.ratings.lock().unwrap().forget_all();
         }
         true
     }
@@ -377,37 +395,50 @@ impl Store {
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
     /// user's content preferences, `None` = not known yet (show a placeholder).
     fn safe(&mut self, id: AppId) -> Option<bool> {
-        if let Some(ids) = self.ratings.lock().unwrap().get(&id) {
-            return Some(!ids.iter().any(|d| self.hidden.contains(d)));
+        self.rating(id).shown()
+    }
+
+    fn rating(&mut self, id: AppId) -> ratings::Rating {
+        let rating = self.ratings.lock().unwrap().rate(id, &self.hidden);
+        if rating == ratings::Rating::Failed && !self.failed_seen.contains(&id) {
+            self.failed_seen.push(id);
         }
-        if !self.ratings_pending.contains(&id) {
-            self.ratings_pending.push(id);
-        }
-        None
+        rating
+    }
+
+    /// Ask again for these games' ratings, if they couldn't be fetched.
+    pub(crate) fn retry_ratings(&mut self, ids: &[AppId]) {
+        self.ratings.lock().unwrap().forget_failed_of(ids);
+    }
+
+    /// The failed games this frame's view saw become what the retry notice
+    /// offers. `true` when that changed (draw again to show it).
+    fn end_rating_frame(&mut self) -> bool {
+        let seen = std::mem::take(&mut self.failed_seen);
+        let changed = seen != self.failed_shown;
+        self.failed_shown = seen;
+        changed
     }
 
     /// Fetch content descriptors for everything that asked this frame.
     fn flush_ratings(&mut self) {
-        if self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
-            return;
+        let batches = self.ratings.lock().unwrap().take_batches();
+        for ids in batches {
+            self.send_ratings(ids);
         }
-        *self.ratings_busy.lock().unwrap() = true;
-        let ids: Vec<AppId> = self.ratings_pending.drain(..).take(100).collect();
-        let (api, out, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ratings_busy.clone(), self.egui.clone());
+    }
+
+    fn send_ratings(&self, ids: Vec<AppId>) {
+        let (api, out, ctx) = (self.api.clone(), self.ratings.clone(), self.egui.clone());
         self.rt.spawn(async move {
-            match api.browse(&ids).await {
-                Ok(items) => {
-                    let mut m = out.lock().unwrap();
-                    for id in &ids {
-                        m.insert(*id, Vec::new());
-                    }
-                    for i in items {
-                        m.insert(i.app_id, i.content_descriptors);
-                    }
+            let answer = match ratings::retried(ratings::RATINGS_RETRY, || api.browse(&ids)).await {
+                Ok(items) => Some(items.into_iter().map(|i| (i.app_id, i.content_descriptors)).collect()),
+                Err(e) => {
+                    tracing::warn!(games = ids.len(), "content ratings: {e}");
+                    None
                 }
-                Err(e) => tracing::warn!("content ratings: {e}"),
-            }
-            *busy.lock().unwrap() = false;
+            };
+            out.lock().unwrap().publish(&ids, answer);
             ctx.request_repaint();
         });
     }
@@ -563,12 +594,20 @@ impl Store {
         if self.allowed.contains(&id) || self.hidden.is_empty() {
             return Some(Ok(true));
         }
-        if let Some(classified) = self.shown(id) {
-            return Some(Ok(classified));
+        let rating = self.rating(id);
+        self.flush_ratings();
+        let details = self.details_result(id);
+        let descriptors = match &details {
+            Some(Ok(d)) => Some(d.content_descriptors.as_deref()),
+            _ => None,
+        };
+        match ratings::page_access(rating, descriptors, &self.hidden) {
+            ratings::PageAccess::Allow => Some(Ok(true)),
+            ratings::PageAccess::Gate => Some(Ok(false)),
+            ratings::PageAccess::Wait => details.and_then(Result::err).map(Err),
+            // Retrying the page (`retry_details`) asks for the rating again too.
+            ratings::PageAccess::Unrated => Some(Err("Connection error".into())),
         }
-        self.details_result(id).map(|result| result.map(|details| {
-            !details.content_descriptors.iter().any(|descriptor| self.hidden.contains(descriptor))
-        }))
     }
 
     pub(crate) fn allow_big_picture_page(&mut self, id: AppId) {
@@ -582,12 +621,12 @@ impl Store {
         self.details(id)
     }
 
-    /// `Some(true)` = fine to show, `Some(false)` = hidden by the mature
-    /// content settings, `None` = not known yet.
-    pub(crate) fn shown(&mut self, id: AppId) -> Option<bool> {
-        let r = self.safe(id);
+    /// The rating of every game shown together, asked for in one go (in
+    /// this order) so none waits behind a request for another.
+    pub(crate) fn ratings_of(&mut self, ids: &[AppId]) -> HashMap<AppId, ratings::Rating> {
+        let shown = ids.iter().map(|id| (*id, self.rating(*id))).collect();
         self.flush_ratings();
-        r
+        shown
     }
 }
 
@@ -615,8 +654,9 @@ impl Extension for Store {
         }
         if let client::Event::LoggedIn { .. } = event {
             // A new account: its own picks and discovery queue.
-            self.recs_asked = false;
+            self.recs_country = None;
             self.recs = None;
+            self.reset_home();
             self.discovery = None;
             self.discovery_wait = false;
             self.discovery_late = false;
@@ -688,6 +728,8 @@ impl Extension for Store {
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         self.drawn_frame = self.frames;
+        // Only what this view rates counts (Big Picture rates games too).
+        self.failed_seen.clear();
         if let Some(arg) = self.nav_out.take() {
             ctx.navigate("store", arg);
         }
@@ -750,6 +792,10 @@ impl Extension for Store {
                 view => {
                     ui.add_space(8.0);
                     w::centered(ui, 1200.0, 28.0, |ui| {
+                        if view != View::Home && !self.failed_shown.is_empty() {
+                            let failed = self.failed_shown.clone();
+                            self.ratings_notice(ui, &t, &failed);
+                        }
                         match view {
                             View::Home => self.home(ui, &t),
                             View::Section(id) => self.section(ui, &t, &id),
@@ -775,6 +821,9 @@ impl Extension for Store {
             }
         }
         self.flush_ratings();
+        if self.end_rating_frame() {
+            ui.ctx().request_repaint();
+        }
         self.micro_end_frame();
         self.gift_dialog(ui, &t, ctx);
         self.cart_popup_ui(ui, &t, ctx);
@@ -793,6 +842,7 @@ impl Extension for Store {
                 } else {
                     self.hidden.insert(*id);
                 }
+                self.reset_home();
             }
         }
         ui.add_space(14.0);
@@ -844,6 +894,10 @@ fn view_key(v: &View) -> String {
         View::Cart => "cart".into(),
     }
 }
+
+/// How long the front page waits for the personal shelves before showing
+/// the featured games without them.
+const PICKS_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Padding that clamps i8 margins for very wide windows.
 fn pad_margin(ui: &Ui, max: f32) -> f32 {
@@ -949,69 +1003,115 @@ impl Store {
             Err(e) => {
                 w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
                 if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    self.front = None;
+                    self.reload_front(&[]);
                 }
                 return;
             }
         };
-        // Hide items the user filtered out; wait for ratings before showing art.
-        let (spotlight, sections) = front.as_ref();
-        let spotlight: Vec<_> = spotlight.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-        let mut sections: Vec<_> = sections
-            .iter()
-            .map(|s| {
-                let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) != Some(false)).collect();
-                (s, items)
-            })
-            .collect();
         // Your picks first (Steam's discovery queues, friends, favourite tags),
-        // without games you own; the featured lists follow.
-        let recommendations = self.personal_sections();
-        let personal: Vec<_> = recommendations
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|s| {
-                let items: Vec<_> = s.items.iter().filter(|i| !self.owned.contains(&i.app_id) && self.safe(i.app_id) != Some(false)).collect();
-                (s, items)
-            })
-            .filter(|(_, items)| items.len() >= 3)
-            .collect();
-        let spotlight = match personal.first() {
-            Some((_, items)) => items.iter().copied().filter(|i| self.safe(i.app_id) == Some(true)).take(10).collect(),
-            None => spotlight,
-        };
-        for (_, items) in &mut sections {
-            items.retain(|i| !self.owned.contains(&i.app_id));
-        }
-        if spotlight.is_empty() && !self.ratings_pending.is_empty() {
+        // without games you own; the featured lists follow. Once shown, the
+        // page stays as it is until the store reloads.
+        let Some(layout) = self.settle_home(&front) else {
             let w_ = ui.available_width();
             let (r, _) = ui.allocate_exact_size(vec2(w_, 400.0), Sense::hover());
             w::skeleton(ui, t, r, t.corner());
-            ui.add_space(32.0);
+            return;
+        };
+        if layout.is_empty() && layout.failed.is_empty() {
+            w::empty(ui, t, icons::SLIDERS, t!("Nothing to show with this filter."), "");
+            return;
         }
-        if !spotlight.is_empty() {
-            if let Some((s, _)) = personal.first() {
-                ui.label(w::text_bold(&s.title, 20.0, t.text));
+        if layout.is_empty() {
+            w::empty(ui, t, icons::WARNING, t!("The store didn't load"), t!("Connection error"));
+            if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
+                self.reload_front(&layout.failed);
+            }
+            return;
+        }
+        if !layout.failed.is_empty() && self.ratings_notice(ui, t, &layout.failed) {
+            self.reset_home();
+            return;
+        }
+        if !layout.spotlight.is_empty() {
+            if let Some(title) = &layout.spotlight_title {
+                ui.label(w::text_bold(title, 20.0, t.text));
                 ui.add_space(8.0);
             }
+            let spotlight: Vec<_> = layout.spotlight.iter().collect();
             self.carousel(ui, t, &spotlight);
             ui.add_space(32.0);
         }
-        for (s, items) in personal.iter().skip(1).chain(sections.iter()) {
-            self.shelf(ui, t, s, items);
+        for s in &layout.shelves {
+            let items: Vec<_> = s.items.iter().collect();
+            self.shelf(ui, t, s, &items);
             ui.add_space(28.0);
         }
+        self.home_layout = Some(layout);
+    }
+
+    /// The front page to show: the one already shown, or a new one once
+    /// the games' ratings and (for a while) the personal shelves are in.
+    fn settle_home(&mut self, front: &StoreFront) -> Option<home::HomeLayout> {
+        let sections = self.personal_sections();
+        let waited = self.picks_wait.get_or_insert_with(std::time::Instant::now).elapsed();
+        let countryless = self.recs_country.as_deref() == Some("");
+        let picks = match (&self.recs, &sections) {
+            // Without a country Steam has no discovery queues for us; wait
+            // (a while) for it before the shelves settle without them.
+            (_, Some(_)) if countryless && waited < PICKS_WAIT => home::Picks::Pending,
+            (_, Some(s)) => home::Picks::Ready(s),
+            (None, None) if self.recs_country.is_some() => home::Picks::Pending,
+            (Some((_, shelves)), None) if matches!(*shelves.lock().unwrap(), Load::Loading) => home::Picks::Pending,
+            _ => home::Picks::Unavailable,
+        };
+        if matches!(picks, home::Picks::Pending) && self.home_layout.is_none() && waited < PICKS_WAIT {
+            self.egui.request_repaint_after(PICKS_WAIT.saturating_sub(waited));
+        }
+        let (ratings, hidden) = (&self.ratings, &self.hidden);
+        let mut rate = |id| ratings.lock().unwrap().rate(id, hidden);
+        let mut filter = home::Filter { rate: &mut rate, owned: &self.owned, failed: Vec::new() };
+        home::settle(self.home_layout.take(), front, picks, waited >= PICKS_WAIT, &mut filter)
+    }
+
+    /// Load the front page again, retrying the `failed` games' ratings.
+    pub(crate) fn reload_front(&mut self, failed: &[AppId]) {
+        self.front = None;
+        self.retry_ratings(failed);
+        self.reset_home();
+    }
+
+    /// The `failed` games are hidden because their rating couldn't be
+    /// fetched: say so and offer to ask again. `true` when asked again.
+    fn ratings_notice(&mut self, ui: &mut Ui, t: &Theme, failed: &[AppId]) -> bool {
+        let mut retry = false;
+        ui.horizontal(|ui| {
+            ui.label(w::text(icons::WARNING, 14.0, t.text_dim));
+            ui.label(w::text(t!("Some games are hidden because their content rating couldn't be loaded."), 13.0, t.text_dim));
+            retry = w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Ghost, w::Size::Sm).clicked();
+        });
+        ui.add_space(12.0);
+        if retry {
+            self.retry_ratings(failed);
+        }
+        retry
+    }
+
+    /// Lay the front page out again from fresh data.
+    fn reset_home(&mut self) {
+        self.home_layout = None;
+        self.picks_wait = None;
     }
 
     /// Ask for the personal picks once signed in, and turn them into
     /// shelves of store cards when they arrive.
     fn personal(&mut self, ctx: &mut Ctx) {
-        if !self.recs_asked && ctx.state.online() {
-            self.recs_asked = true;
-            ctx.send(client::Command::LoadStoreRecommendations { language: i18n::language().steam_name().to_string() });
+        if let Some(country) = picks_to_ask(self.recs_country.as_deref(), ctx.state.online(), &ctx.state.country) {
+            self.recs_country = Some(country.clone());
+            // Shelves for another country are no longer the ones to show.
+            self.recs = None;
+            ctx.send(client::Command::LoadStoreRecommendations { language: i18n::language().steam_name().to_string(), country });
         }
-        let Some(recs) = ctx.state.store_recs.clone() else { return };
+        let Some(recs) = picks_for(ctx.state.store_recs.as_ref(), self.recs_country.as_deref()).cloned() else { return };
         if self.recs.as_ref().is_some_and(|(r, _)| *r == recs) {
             return;
         }
@@ -1263,7 +1363,7 @@ impl Store {
             Some(Ok(v)) if v.is_empty() => w::empty(ui, t, icons::SEARCH, t!("No results"), t!("Try a different name.")),
             Some(Ok(v)) => {
                 let v: Vec<_> = v.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-                if v.is_empty() && !self.ratings_pending.is_empty() {
+                if v.is_empty() && !self.ratings.lock().unwrap().is_idle() {
                     w::loading(ui, t, t!("Searching…"));
                 }
                 for item in &v {
@@ -1868,7 +1968,8 @@ impl Store {
                 row(ui, icons::USERS, t.in_game, t!("Friends playing right now: {n}", n = playing.len()));
                 ui.horizontal_wrapped(|ui| {
                     for p in playing.iter().take(8) {
-                        w::avatar(ui, t, &model::art::avatar(p.avatar_hash.as_deref()), 30.0, Some(t.in_game)).on_hover_text(&p.name);
+                        let response = w::avatar(ui, t, &model::art::avatar(p.avatar_hash.as_deref()), 30.0, Some(t.in_game)).on_hover_text(&p.name);
+                        crate::friend_game::page_context_menu(&response, t, ctx, p);
                     }
                 });
             }
@@ -1987,7 +2088,7 @@ impl Store {
         match self.safe(id) {
             Some(ok) => !ok,
             // Until we know, use the details call if it has already answered.
-            None => self.details(id).is_some_and(|d| d.content_descriptors.iter().any(|x| self.hidden.contains(x))),
+            None => self.details(id).is_some_and(|d| d.content_descriptors.iter().flatten().any(|x| self.hidden.contains(x))),
         }
     }
 
@@ -2043,15 +2144,99 @@ pub(super) fn query_card(q: store::query::QueryItem) -> Item {
     Item { app_id: q.app_id, name: q.name, header: q.header, large: q.capsule, price: q.price, windows: q.platforms.0 }
 }
 
+/// The country to ask for personal picks with, when they should be asked
+/// (again): once signed in, and whenever Steam reports another country.
+fn picks_to_ask(asked: Option<&str>, online: bool, country: &str) -> Option<String> {
+    (online && asked != Some(country)).then(|| country.to_string())
+}
+
+/// The picks that answer the last request; an answer for another country
+/// (an older request, or the last account's) is not shown.
+fn picks_for<'a>(recs: Option<&'a model::StoreRecommendations>, asked: Option<&str>) -> Option<&'a model::StoreRecommendations> {
+    recs.filter(|r| Some(r.country.as_str()) == asked)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{View, view_arg};
+    use super::{View, picks_for, picks_to_ask, view_arg};
+
+    #[test]
+    fn asks_for_picks_again_when_the_country_changes() {
+        assert_eq!(picks_to_ask(None, false, "SE"), None);
+        assert_eq!(picks_to_ask(None, true, ""), Some(String::new()));
+        assert_eq!(picks_to_ask(Some(""), true, "SE"), Some("SE".into()));
+        assert_eq!(picks_to_ask(Some("SE"), true, "SE"), None);
+        assert_eq!(picks_to_ask(Some("SE"), true, "US"), Some("US".into()));
+    }
+
+    #[test]
+    fn shows_only_the_picks_for_the_country_asked_last() {
+        let se = model::StoreRecommendations { country: "SE".into(), ..Default::default() };
+        assert!(picks_for(Some(&se), Some("SE")).is_some());
+        assert!(picks_for(Some(&se), Some("US")).is_none());
+        assert!(picks_for(Some(&se), None).is_none());
+        assert!(picks_for(None, Some("SE")).is_none());
+    }
 
     #[test]
     fn encodes_discovery_routes() {
         assert_eq!(view_arg(&View::Discovery(0)).as_deref(), Some("discovery"));
         assert_eq!(view_arg(&View::Discovery(4)).as_deref(), Some("discovery/4"));
         assert_eq!(view_arg(&View::Browse).as_deref(), Some("browse"));
+    }
+
+    #[test]
+    fn a_new_country_drops_the_personal_cards_and_their_prices() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        let cards: super::Shared<std::sync::Arc<[store::Section]>> = std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(std::sync::Arc::from(Vec::new()))));
+        store.recs = Some((Default::default(), cards));
+        assert!(store.sync_locale_to("de".into()));
+        assert!(store.recs.is_none(), "cards priced in the old currency were kept");
+    }
+
+    #[test]
+    fn games_shown_together_are_rated_in_one_go() {
+        // Never driven: the ratings requests stay in flight, like a stalled service.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        let unknown = |r: &super::Rating| *r == super::Rating::Unknown;
+        assert!(store.ratings_of(&[1, 2, 3]).values().all(unknown));
+        assert!(store.ratings_of(&[4]).values().all(unknown));
+        let book = store.ratings.lock().unwrap();
+        assert!((1..=4).all(|id| book.in_flight(id)), "a game waited behind another game's request");
+    }
+
+    #[test]
+    fn a_game_that_couldnt_be_rated_is_not_taken_for_a_filtered_one() {
+        use super::Rating;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        let hidden = *store.hidden.iter().next().unwrap();
+        store.ratings.lock().unwrap().publish(&[1], None);
+        store.ratings.lock().unwrap().publish(&[2, 3], Some(vec![(2, vec![hidden])]));
+        assert_eq!([store.rating(1), store.rating(2), store.rating(3)], [Rating::Failed, Rating::Filtered, Rating::Show]);
+        store.retry_ratings(&[1]);
+        assert_eq!(store.rating(1), Rating::Unknown);
+    }
+
+    #[test]
+    fn the_retry_notice_offers_only_what_the_current_view_hides() {
+        use super::Rating;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut store = super::Store::new(rt.handle().clone(), egui::Context::default());
+        store.ratings.lock().unwrap().publish(&[1, 2], None);
+        store.ratings.lock().unwrap().publish(&[3], Some(vec![]));
+        // A search showing games 1 and 3.
+        assert_eq!([store.rating(1), store.rating(3)], [Rating::Failed, Rating::Show]);
+        assert!(store.end_rating_frame());
+        assert_eq!(store.failed_shown, [1]);
+        // The cart, which rates nothing.
+        assert!(store.end_rating_frame());
+        assert!(store.failed_shown.is_empty(), "the notice followed the user to a page with nothing hidden");
+        // Retrying the search's games leaves other failures alone.
+        store.retry_ratings(&[1]);
+        assert_eq!([store.rating(1), store.rating(2)], [Rating::Unknown, Rating::Failed]);
     }
 }
 

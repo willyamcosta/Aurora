@@ -353,6 +353,8 @@ pub fn persona_from_proto(f: &c_msg_client_persona_state::Friend) -> Persona {
             _ => None,
         },
         lobby: f.game_lobby_id.filter(|l| *l != 0),
+        // k_EPersonaStateFlag_InJoinableGame
+        joinable: f.persona_state_flags() & 2 != 0,
         broadcasting: f.broadcast_id.is_some_and(|b| b != 0),
         nickname: None,
         avatar_hash: f.avatar_hash.as_deref().map(hex),
@@ -1108,5 +1110,12 @@ mod tests {
             avatar_url(&[], "https://tracker.evil.example/pixel.png", 440),
             Some(model::art::header(440))
         );
+    }
+
+    #[test]
+    fn a_friend_in_a_joinable_game_can_be_joined_before_it_says_how() {
+        let friend = |flags: u32| c_msg_client_persona_state::Friend { friendid: Some(7), game_played_app_id: Some(440), persona_state_flags: Some(flags), ..Default::default() };
+        assert!(persona_from_proto(&friend(2)).joinable);
+        assert!(!persona_from_proto(&friend(0)).joinable);
     }
 }

@@ -1318,7 +1318,7 @@ impl Library {
             if !o.is_some_and(|o| o.kind.eq_ignore_ascii_case("music")) {
                 return false;
             }
-        } else if f.kinds.is_empty() && o.is_some_and(|o| !is_game_kind(&o.kind)) {
+        } else if f.kinds.is_empty() && !e.is_game() {
             return false;
         }
         if f.count() == 0 {
@@ -2672,9 +2672,10 @@ impl Library {
                         }
                         ui.add_space(22.0);
                         if let Some(g) = &installed {
-                            w::stat(ui, t, t!("Last played"), &g.last_played.map(ui::ago).unwrap_or_else(|| t!("Never").to_string()));
+                            let played = ctx.state.my_play_record(id, Some(g));
+                            w::stat(ui, t, t!("Last played"), &played.last_played.map(ui::ago).unwrap_or_else(|| t!("Never").to_string()));
                             ui.add_space(20.0);
-                            crate::offline_ui::playtime_stat(ui, t, ctx.state, id, g.playtime_minutes);
+                            crate::offline_ui::playtime_stat(ui, t, ctx.state, id, played.playtime_minutes);
                             ui.add_space(20.0);
                             w::stat(ui, t, t!("Size"), &ui::bytes(g.size_on_disk));
                             // Where the game's Steam features come from (see docs/steam-compatibility.md).
@@ -2694,9 +2695,10 @@ impl Library {
                                 ui.add_space(20.0);
                                 ui.scope(|ui| w::stat(ui, t, t!("Steam features"), mode)).response.on_hover_text(why);
                             }
-                        } else if let Some(o) = &owned {
-                            let size: u64 = o.depots.iter().filter(|d| d.dlc_app.is_none() && (d.os.is_empty() || d.os.contains("windows"))).filter_map(|d| d.manifest("public").map(|m| m.1)).sum();
-                            if size > 0 {
+                        } else if owned.is_some() {
+                            // The install dialog's default build.
+                            let download = fresh_install_sizes(self.games.get(&id), ctx, id, "windows").download;
+                            if let Some(size) = download.filter(|&b| b > 0) {
                                 w::stat(ui, t, t!("Download size"), &format!("≈ {}", ui::bytes(size)));
                             }
                         }
@@ -2945,11 +2947,19 @@ impl Library {
             if friends.is_empty() {
                 ui.label(w::text(t!("None of your friends are playing this right now."), 13.0, t.text_faint));
             }
+            let mut actions = Vec::new();
             ui.horizontal_wrapped(|ui| {
                 for p in friends {
-                    w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(t.in_game)).on_hover_text(&p.name);
+                    let r = w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(t.in_game)).on_hover_text(p.display_name());
+                    if r.clicked() {
+                        actions.push(extensions::Action::OpenChat(p.steam_id));
+                    }
+                    crate::friend_game::context_menu(&r, &t, ctx.state, &p, &mut actions);
                 }
             });
+            for a in actions {
+                ctx.act(a);
+            }
         });
         ui.add_space(12.0);
 
@@ -3024,20 +3034,8 @@ impl Library {
     /// `platform`: the build to download ("windows", "linux"; empty keeps
     /// the installed one, else Windows).
     fn queue_install_as(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String) {
-        let s = self.games.get(&id).cloned().unwrap_or_default();
-        let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
-        let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
-        let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
-        ctx.send(Command::Install(client::download::InstallRequest {
-            app_id: id,
-            library,
-            steam_root,
-            branch: if s.branch.is_empty() { "public".into() } else { s.branch.clone() },
-            language,
-            skip_dlc: s.disabled_dlc.iter().copied().collect(),
-            add_dlc: s.enabled_dlc.iter().copied().collect(),
-            platform,
-        }));
+        let req = install_request(self.games.get(&id), ctx, id, library, platform);
+        ctx.send(Command::Install(req));
         ctx.toast(t!("Added to downloads"));
     }
 
@@ -3093,7 +3091,11 @@ impl Library {
                 }
             }
             ui.add_space(8.0);
-            let size = dlg.size(ctx);
+            let sizes = fresh_install_sizes(self.games.get(&id), ctx, id, &dlg.platform);
+            if let Some(download) = sizes.download.filter(|&b| b > 0) {
+                ui.label(w::text(t!("Download size: {size}", size = ui::bytes(download)), 13.5, t.text));
+            }
+            let size = sizes.disk;
             if size > 0 {
                 ui.label(w::text(t!("Space required: {size}", size = ui::bytes(size)), 13.5, t.text));
                 if fs4_free(&dlg.library).is_some_and(|f| f < size) {
@@ -3867,6 +3869,35 @@ fn fs4_free(path: &std::path::Path) -> Option<u64> {
     fs4::available_space(path).ok()
 }
 
+/// What installing `id` sends to the downloader, from the game's settings.
+fn install_request(settings: Option<&GameSettings>, ctx: &Ctx, id: AppId, library: Option<PathBuf>, platform: String) -> client::download::InstallRequest {
+    let s = settings.cloned().unwrap_or_default();
+    let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
+    let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
+    let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
+    client::download::InstallRequest {
+        app_id: id,
+        library,
+        steam_root,
+        branch: if s.branch.is_empty() { "public".into() } else { s.branch.clone() },
+        language,
+        skip_dlc: s.disabled_dlc.iter().copied().collect(),
+        add_dlc: s.enabled_dlc.iter().copied().collect(),
+        platform,
+    }
+}
+
+/// Download and disk sizes of a fresh install, from the same depot plan the
+/// downloader uses (language, OS, 64-bit, owned DLC, branch).
+fn fresh_install_sizes(settings: Option<&GameSettings>, ctx: &Ctx, id: AppId, platform: &str) -> client::download::InstallSizes {
+    let Some(apps) = ctx.state.apps.as_ref() else { return Default::default() };
+    let Some(app) = apps.get(&id) else { return Default::default() };
+    // The downloader counts every app in the library as owned (session.rs, before `download::run`).
+    let owned: HashSet<AppId> = apps.keys().copied().collect();
+    let req = install_request(settings, ctx, id, None, platform.to_string());
+    client::download::install_sizes(app, &owned, &req, &HashSet::new())
+}
+
 pub(crate) struct InstallDialog {
     app: AppId,
     libraries: Vec<std::path::PathBuf>,
@@ -3892,17 +3923,6 @@ impl InstallDialog {
         let library = libraries.iter().max_by_key(|l| fs4_free(l).unwrap_or(0)).cloned().unwrap_or_default();
         Self { app, libraries, library, desktop: true, platform: "windows".into(), choose_platform }
     }
-
-    /// Download size of the chosen build (base game, no DLC).
-    fn size(&self, ctx: &Ctx) -> u64 {
-        let os = self.platform.as_str();
-        ctx.state
-            .apps
-            .as_ref()
-            .and_then(|a| a.get(&self.app))
-            .map(|o| o.depots.iter().filter(|d| d.dlc_app.is_none() && !d.shared_install && (d.os.is_empty() || d.os.split(',').any(|x| x.trim() == os))).filter_map(|d| d.manifest("public").map(|m| m.1)).sum())
-            .unwrap_or(0)
-    }
 }
 
 
@@ -3920,11 +3940,6 @@ fn home_button(ui: &mut Ui, t: &Theme, selected: bool, width: f32) -> egui::Resp
     let galley = p.layout_no_wrap(format!("{}   {}", icons::HOUSE, t!("Library home")), w::font_semibold(14.0), color);
     p.galley(rect.center() - galley.size() / 2.0, galley, color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// App types the library shows by default. Unknown types count as games.
-fn is_game_kind(kind: &str) -> bool {
-    matches!(kind, "game" | "demo" | "")
 }
 
 /// Linux: "Compatibility" in a game's Manage menu, like Steam's Properties >
@@ -4424,6 +4439,7 @@ impl Library {
                         .response
                         .interact(Sense::click());
                     ui.ctx().data_mut(|d| d.insert_temp(hover_id, member.hovered()));
+                    crate::friend_game::page_context_menu(&member, t, ctx, &p);
                     if member.on_hover_text(t!("View profile")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         ctx.navigate("profile", Some(copy.to_string()));
                     }
@@ -4537,6 +4553,7 @@ impl Library {
                         })
                         .response
                         .interact(Sense::click());
+                    crate::friend_game::page_context_menu(&resp, t, ctx, &p);
                     if !pending && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         pick = Some(owner);
                     }
@@ -5671,7 +5688,7 @@ impl Library {
         let mut d = InstallDialog::new(id, ctx);
         d.platform = platform.into();
         let libraries = d.libraries.iter().map(|l| (l.clone(), fs4_free(l).unwrap_or(0))).collect();
-        let size = d.size(ctx);
+        let size = fresh_install_sizes(self.games.get(&id), ctx, id, platform).disk;
         InstallPlan { libraries, default: d.library, size, choose_platform: d.choose_platform }
     }
 

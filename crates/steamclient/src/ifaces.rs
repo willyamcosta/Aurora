@@ -67,6 +67,7 @@ pub fn imp(kind: &str, name: &str) -> Option<Fp> {
         ("ISteamUtils", "GetAPICallFailureReason") => f!(ut_call_failure),
         ("ISteamUtils", "GetAPICallResult") => f!(ut_call_result),
         ("ISteamUtils", "GetSteamUILanguage") => f!(ut_ui_language),
+        ("ISteamUtils", "IsOverlayEnabled") => f!(ut_overlay_enabled),
         ("ISteamUtils", "InitFilterText") => f!(yes),
         ("ISteamUtils", "FilterText") => f!(ut_filter_text),
 
@@ -215,6 +216,9 @@ extern "C" fn one() -> i32 {
 }
 extern "C" fn yes() -> bool {
     true
+}
+extern "C" fn ut_overlay_enabled() -> bool {
+    crate::overlay::enabled_for_game()
 }
 extern "C" fn minus_one() -> i32 {
     -1
@@ -829,7 +833,7 @@ extern "C" fn fr_overlay_invite(_t: This, lobby: u64) {
 extern "C" fn fr_overlay_invite_connect(_t: This, connect: *const c_char) {
     overlay("invite_connect".into(), unsafe { text(connect) });
 }
-/// InviteUserToGame: an invite link in chat (what reaches official clients).
+/// InviteUserToGame: Aurora sends Steam's own game invite.
 extern "C" fn fr_invite_to_game(_t: This, friend: u64, connect: *const c_char) -> bool {
     let connect = unsafe { text(connect) };
     crate::log!("invite {friend} with {connect:?}");
@@ -1467,6 +1471,11 @@ extern "C" fn nu_timestamp(_t: This) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn games_can_ask_whether_the_overlay_is_on() {
+        assert!(imp("ISteamUtils", "IsOverlayEnabled").is_some());
+    }
 
     #[test]
     fn friend_flags() {

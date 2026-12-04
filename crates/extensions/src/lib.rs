@@ -121,6 +121,9 @@ pub enum Action {
     /// Accept a game invite: start the game with `connect` (its launch
     /// arguments, e.g. `+connect_lobby 123`), or install it first.
     JoinGame { app_id: model::AppId, connect: String },
+    /// Join a friend whose game says it can be joined but hasn't said how
+    /// yet: wait for its connect string, then join like [`Action::JoinGame`].
+    JoinFriendGame(model::SteamId),
     /// Switch the interface language (`"en"`, `"ru"`).
     SetLanguage(String),
     /// Activate an installed theme by id, or `None` to use the default Aurora UI.
