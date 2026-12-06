@@ -1,5 +1,6 @@
 //! Everything related to text, fonts, text layout, cursors etc.
 
+mod cjk;
 pub mod cursor;
 mod face_store;
 mod family;
@@ -21,7 +22,9 @@ mod unicode;
 
 pub use {
     font_data::{Blob, FontData, FontVariationAxis},
-    font_definitions::{FontDefinitions, FontInsert, FontPriority, InsertFontFamily},
+    font_definitions::{
+        CjkFontPreferences, FontDefinitions, FontInsert, FontPriority, InsertFontFamily,
+    },
     font_id::{FontFamily, FontId},
     font_provider::{FallbackRequest, FontProvider},
     font_tweak::{FontTweak, HintingTarget, SmoothHinting},

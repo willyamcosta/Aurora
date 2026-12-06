@@ -1,7 +1,7 @@
 use alloc::collections::BTreeMap;
 
 use crate::text::{
-    FontFamily,
+    CjkFontPreferences, FontFamily,
     face_store::{FaceStore, FontFaceKey},
     font_provider::FontProviders,
 };
@@ -14,8 +14,7 @@ pub(crate) struct FamilyKey(pub(crate) usize);
 
 /// The fallback chain of one [`FontFamily`], and the caches for resolving chars against it.
 ///
-/// This is the only place that decides which face renders a given char:
-/// first the fonts the [`FontProviders`] install up front (the configured fonts),
+/// Context-free resolution tries the fonts the [`FontProviders`] install up front (the configured fonts),
 /// then fonts they discover on demand, then the `.notdef` glyph ("tofu") of the primary face.
 #[derive(Debug)]
 pub(crate) struct Family {
@@ -25,6 +24,8 @@ pub(crate) struct Family {
     ///
     /// Configured fonts first, then any discovered by the [`FontProviders`].
     chain: Vec<FontFaceKey>,
+
+    cjk_faces: Option<[Option<FontFaceKey>; 4]>,
 
     /// Cache: `char → which face in the fallback chain owns this char`.
     ///
@@ -38,7 +39,12 @@ pub(crate) struct Family {
 
 impl Family {
     /// Install the fonts the providers want for `name` up front, in provider order.
-    pub fn new(name: &FontFamily, faces: &mut FaceStore, providers: &FontProviders) -> Self {
+    pub fn new(
+        name: &FontFamily,
+        faces: &mut FaceStore,
+        providers: &FontProviders,
+        cjk_fonts: &CjkFontPreferences,
+    ) -> Self {
         let mut chain: Vec<FontFaceKey> = Vec::new();
         for insert in providers.fonts_for_family(name) {
             match faces.install(&insert.name, &insert.data) {
@@ -65,9 +71,24 @@ impl Family {
             }
         }
 
+        let configured_face = |name: Option<&str>| {
+            let name = name?;
+            chain
+                .iter()
+                .copied()
+                .find(|&key| faces.get(key).is_some_and(|face| face.name() == name))
+        };
+        let cjk_faces = [
+            cjk_fonts.simplified_chinese.as_deref(),
+            cjk_fonts.traditional_chinese.as_deref(),
+            cjk_fonts.japanese.as_deref(),
+            cjk_fonts.korean.as_deref(),
+        ]
+        .map(configured_face);
         Self {
             name: name.clone(),
             chain,
+            cjk_faces: cjk_faces.iter().any(Option::is_some).then_some(cjk_faces),
             face_cache: Default::default(),
             characters: None,
         }
@@ -76,6 +97,10 @@ impl Family {
     #[inline]
     pub fn name(&self) -> &FontFamily {
         &self.name
+    }
+
+    pub(super) fn cjk_faces(&self) -> Option<[Option<FontFaceKey>; 4]> {
+        self.cjk_faces
     }
 
     /// The primary face, if any.
@@ -168,7 +193,7 @@ impl Family {
         Some(key)
     }
 
-    /// The first face in the whole chain whose charmap supports `c`.
+    /// The first face in the chain whose charmap supports `c`.
     fn find_face_for_char(&self, c: char, faces: &mut FaceStore) -> Option<FontFaceKey> {
         Self::find_face_for_char_in(&self.chain, c, faces)
     }

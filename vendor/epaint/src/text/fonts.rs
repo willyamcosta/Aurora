@@ -612,8 +612,12 @@ impl FontsImpl {
             return *key;
         }
         let key = FamilyKey(self.families.len());
-        self.families
-            .push(Family::new(family, &mut self.faces, &self.font_providers));
+        self.families.push(Family::new(
+            family,
+            &mut self.faces,
+            &self.font_providers,
+            &self.definitions.cjk_fonts,
+        ));
         self.family_keys.insert(family.clone(), key);
         key
     }
@@ -636,6 +640,16 @@ impl FontsImpl {
     #[inline]
     pub fn resolve_cluster_face(&mut self, family: FamilyKey, cluster: &str) -> FontFaceKey {
         self.families[family.0].resolve_cluster(&mut self.faces, &mut self.font_providers, cluster)
+    }
+
+    pub(super) fn cjk_faces(&self, family: FamilyKey) -> Option<[Option<FontFaceKey>; 4]> {
+        self.family(family).cjk_faces()
+    }
+
+    pub(super) fn face_covers(&mut self, face: FontFaceKey, character: char) -> bool {
+        self.faces
+            .get_mut(face)
+            .is_some_and(|face| face.glyph_id_resolution(character).is_some())
     }
 
     /// Resolve `c` to its (face, [`GlyphInfo`]) at the given face's location.

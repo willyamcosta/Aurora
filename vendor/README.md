@@ -35,6 +35,18 @@ the in-game overlay responsive on Wayland.
 - `FontColorTransferFunction::to_atlas_color` applies the transfer function to
   each channel of such texels.
 
+- `FontDefinitions::cjk_fonts` names the faces to try for CJK text. Layout
+  infers each paragraph's language from its characters. Hangul takes priority
+  over kana. Chinese uses Traditional only with exclusive Traditional evidence
+  and no exclusive Simplified evidence. If the selected face lacks a glyph,
+  layout uses the regular fallback chain and its per-character cache.
+  Aurora supplies the four regional faces from fontconfig.
+- The Chinese form table is generated from Unicode 17.0.0
+  [Unihan_Variants.txt](https://www.unicode.org/Public/17.0.0/ucd/Unihan.zip),
+  using `kSimplifiedVariant` and `kTraditionalVariant`. Run
+  `python3 vendor/epaint/unihan/generate.py Unihan.zip` to reproduce it.
+  The Unicode data license is in `vendor/epaint/unihan/LICENSE`.
+
 ## egui_glow
 
 - Fragment shader: on desktop OpenGL ≥ 3.3, built as GLSL 330 with a second

@@ -530,6 +530,8 @@ mod linux_fonts {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    use egui::epaint::text::CjkFontPreferences;
+
     pub const MAX_FALLBACK_FONTS: usize = 12;
     const MAX_SCAN_DEPTH: usize = 4;
 
@@ -540,14 +542,57 @@ mod linux_fonts {
         pub is_emoji: bool,
     }
 
-    pub fn discover() -> &'static [DiscoveredFont] {
-        static FONTS: std::sync::OnceLock<Vec<DiscoveredFont>> = std::sync::OnceLock::new();
+    #[derive(Default)]
+    pub struct Discovery {
+        pub fonts: Vec<DiscoveredFont>,
+        pub cjk_fonts: CjkFontPreferences,
+    }
+
+    impl DiscoveredFont {
+        fn face_key(&self) -> (PathBuf, u32) {
+            let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+            (path, self.index)
+        }
+
+        pub fn registration_name(&self, i: usize) -> String {
+            let file = self
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("font");
+            format!("system-{i}-{file}")
+        }
+    }
+
+    pub fn discover() -> &'static Discovery {
+        static FONTS: std::sync::OnceLock<Discovery> = std::sync::OnceLock::new();
         FONTS.get_or_init(|| {
-            let mut fonts = dedup_and_cap(query_fc_match(), MAX_FALLBACK_FONTS);
+            let matches = query_fc_match();
+            let region_keys =
+                [0, 1, 2, 3].map(|i| matches[i].as_ref().map(DiscoveredFont::face_key));
+            let mut fonts =
+                dedup_and_cap(matches.into_iter().flatten().collect(), MAX_FALLBACK_FONTS);
             if fonts.len() < MAX_FALLBACK_FONTS {
-                fonts.extend(discover_fonts_in_dirs(&standard_font_dirs(), MAX_FALLBACK_FONTS));
+                fonts.extend(discover_fonts_in_dirs(
+                    &standard_font_dirs(),
+                    MAX_FALLBACK_FONTS,
+                ));
+                fonts = dedup_and_cap(fonts, MAX_FALLBACK_FONTS);
             }
-            dedup_and_cap(fonts, MAX_FALLBACK_FONTS)
+            let keys: Vec<_> = fonts.iter().map(DiscoveredFont::face_key).collect();
+            let [simplified_chinese, traditional_chinese, japanese, korean] =
+                region_keys.map(|key| {
+                    let key = key?;
+                    let i = keys.iter().position(|candidate| *candidate == key)?;
+                    Some(fonts[i].registration_name(i))
+                });
+            let cjk_fonts = CjkFontPreferences {
+                simplified_chinese,
+                traditional_chinese,
+                japanese,
+                korean,
+            };
+            Discovery { fonts, cjk_fonts }
         })
     }
 
@@ -597,86 +642,79 @@ mod linux_fonts {
         })
     }
 
-    fn query_fc_match() -> Vec<DiscoveredFont> {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn query_fc_match() -> Vec<Option<DiscoveredFont>> {
+        const QUERIES: &[FontQuery<'_>] = &[
+            ("sans-serif:lang=zh-cn", None, false),
+            ("sans-serif:lang=zh-tw", None, false),
+            ("sans-serif:lang=ja", None, false),
+            ("sans-serif:lang=ko", None, false),
+            ("sans-serif:lang=ar", None, false),
+            ("sans-serif:lang=th", None, false),
+            ("sans-serif:lang=hi", None, false),
+            ("sans-serif:lang=he", None, false),
+            ("DejaVu Sans", Some(&["dejavu sans"]), false),
+            ("Noto Sans Symbols", Some(&["noto sans symbols"]), false),
+            ("Noto Sans Symbols 2", Some(&["noto sans symbols 2"]), false),
+            (
+                "Noto Color Emoji",
+                Some(&["noto color emoji", "emoji"]),
+                true,
+            ),
+        ];
+        run_font_queries(QUERIES)
+    }
 
-        const LANG_QUERIES: &[&str] = &[
-            "sans-serif:lang=zh-cn",
-            "sans-serif:lang=zh-tw",
-            "sans-serif:lang=ja",
-            "sans-serif:lang=ko",
-            "sans-serif:lang=ar",
-            "sans-serif:lang=th",
-            "sans-serif:lang=hi",
-            "sans-serif:lang=he",
-        ];
-        const FAMILY_QUERIES: &[(&str, &[&str], bool)] = &[
-            ("DejaVu Sans", &["dejavu sans"], false),
-            ("Noto Sans Symbols", &["noto sans symbols"], false),
-            ("Noto Sans Symbols 2", &["noto sans symbols 2"], false),
-            ("Noto Color Emoji", &["noto color emoji", "emoji"], true),
-        ];
+    type FontQuery<'a> = (&'a str, Option<&'a [&'a str]>, bool);
+
+    fn run_font_queries(queries: &[FontQuery<'_>]) -> Vec<Option<DiscoveredFont>> {
+        use std::sync::atomic::AtomicBool;
 
         let missing = AtomicBool::new(false);
-        let run = |pattern: &str| -> Option<String> {
-            if missing.load(Ordering::Relaxed) {
-                return None;
-            }
-            match Command::new("fc-match")
-                .args(["-f", "%{file}\t%{index}\t%{family}\n", pattern])
-                .output()
-            {
-                Ok(out) if out.status.success() => String::from_utf8(out.stdout).ok(),
-                Ok(_) => None,
-                Err(e) => {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        missing.store(true, Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            let slots: Vec<_> = queries
+                .iter()
+                .map(|&(pattern, expected, is_emoji)| {
+                    let missing = &missing;
+                    let job = move || {
+                        let output = fc_match(missing, pattern)?;
+                        parse_fc_match_line(output.lines().next()?, expected, is_emoji)
+                    };
+                    match std::thread::Builder::new()
+                        .name("aurora-fc-match".into())
+                        .spawn_scoped(scope, job)
+                    {
+                        Ok(worker) => Ok(worker),
+                        Err(_) => Err(job()),
                     }
-                    None
-                }
-            }
-        };
-
-        // Run fontconfig lookups concurrently with bounded, fallible worker
-        // threads (falling back to inline execution if the OS refuses a thread)
-        // while preserving deterministic priority order.
-        enum Slot<'a> {
-            Pending(std::thread::ScopedJoinHandle<'a, Option<DiscoveredFont>>),
-            Ready(Option<DiscoveredFont>),
-        }
-        let mut results: Vec<Option<DiscoveredFont>> = std::thread::scope(|s| {
-            let mut slots = Vec::with_capacity(LANG_QUERIES.len() + FAMILY_QUERIES.len());
-            for &q in LANG_QUERIES {
-                let job = move || {
-                    let stdout = run(q)?;
-                    let line = stdout.lines().next()?;
-                    parse_fc_match_line(line, None, false)
-                };
-                match std::thread::Builder::new().name("aurora-fc-match".into()).spawn_scoped(s, job) {
-                    Ok(h) => slots.push(Slot::Pending(h)),
-                    Err(_) => slots.push(Slot::Ready(job())),
-                }
-            }
-            for &(pattern, expected, is_emoji) in FAMILY_QUERIES {
-                let job = move || {
-                    let stdout = run(pattern)?;
-                    let line = stdout.lines().next()?;
-                    parse_fc_match_line(line, Some(expected), is_emoji)
-                };
-                match std::thread::Builder::new().name("aurora-fc-match".into()).spawn_scoped(s, job) {
-                    Ok(h) => slots.push(Slot::Pending(h)),
-                    Err(_) => slots.push(Slot::Ready(job())),
-                }
-            }
+                })
+                .collect();
             slots
                 .into_iter()
                 .map(|slot| match slot {
-                    Slot::Pending(h) => h.join().ok().flatten(),
-                    Slot::Ready(v) => v,
+                    Ok(worker) => worker.join().ok().flatten(),
+                    Err(result) => result,
                 })
                 .collect()
-        });
-        results.drain(..).flatten().collect()
+        })
+    }
+
+    fn fc_match(missing: &std::sync::atomic::AtomicBool, pattern: &str) -> Option<String> {
+        use std::sync::atomic::Ordering;
+
+        if missing.load(Ordering::Relaxed) {
+            return None;
+        }
+        match Command::new("fc-match")
+            .args(["-f", "%{file}\t%{index}\t%{family}\n", pattern])
+            .output()
+        {
+            Ok(out) if out.status.success() => String::from_utf8(out.stdout).ok(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.store(true, Ordering::Relaxed);
+                None
+            }
+            _ => None,
+        }
     }
 
     fn is_font_ext(path: &Path) -> bool {
@@ -836,8 +874,7 @@ mod linux_fonts {
             if !meta.is_file() || meta.len() == 0 {
                 continue;
             }
-            let key = std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone());
-            if !seen.insert(key) {
+            if !seen.insert(f.face_key()) {
                 continue;
             }
             if f.is_emoji {
@@ -952,13 +989,14 @@ pub fn install_fonts_for_theme(
         }
     }
     #[cfg(target_os = "linux")]
-    for (i, f) in linux_fonts::discover().iter().enumerate() {
+    let discovery = linux_fonts::discover();
+    #[cfg(target_os = "linux")]
+    for (i, f) in discovery.fonts.iter().enumerate() {
         if let Some(bytes) = map_font(&f.path) {
             if !valid_font_header(bytes, f.index) {
                 continue;
             }
-            let file_name = f.path.file_name().and_then(|n| n.to_str()).unwrap_or("font");
-            let name = format!("system-{i}-{file_name}");
+            let name = f.registration_name(i);
             let mut data = egui::FontData::from_static(bytes);
             data.index = f.index;
             if !f.is_emoji {
@@ -971,6 +1009,10 @@ pub fn install_fonts_for_theme(
                 system.push(name);
             }
         }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fonts.cjk_fonts = discovery.cjk_fonts.clone();
     }
     // egui's bundled fonts stay as fallbacks for emoji and rare scripts.
     let mut fallbacks: Vec<String> = system.clone();
@@ -1133,7 +1175,7 @@ mod tests {
     fn install_fonts_registers_fallbacks_into_egui_context() {
         let ctx = egui::Context::default();
         install_fonts_with(&ctx, false);
-        let discovered = linux_fonts::discover();
+        let discovered = &linux_fonts::discover().fonts;
         // Verify fonts load cleanly and text layout works for Latin, CJK, and symbols without panic.
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let galley = ui.painter().layout_no_wrap(

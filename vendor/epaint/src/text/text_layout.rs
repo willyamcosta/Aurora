@@ -10,6 +10,7 @@ use crate::{
     stroke::PathStroke,
     text::{
         ByteIndex, ByteRange, FontPriority,
+        cjk::{CjkLanguage, is_cjk_character, paragraph_language},
         face_store::FontFaceKey,
         fonts::FontsImpl,
         styled_metrics::StyledMetrics,
@@ -70,6 +71,8 @@ struct Paragraph {
 
     /// In case of an empty paragraph ("\n"), use this as height.
     pub empty_paragraph_height: f32,
+
+    cjk_language: Option<Option<CjkLanguage>>,
 }
 
 impl Paragraph {
@@ -79,6 +82,7 @@ impl Paragraph {
             section_index_at_start,
             glyphs: vec![],
             empty_paragraph_height: 0.0,
+            cjk_language: None,
         }
     }
 }
@@ -556,6 +560,8 @@ fn layout_section(
         prev_cluster: None,
     };
     let mut runs = Vec::new();
+    let cjk_faces = fonts.cjk_faces(family);
+    let mut segment_start = byte_range.start.0;
 
     // Process each paragraph segment (split on newlines — the shaper can't handle them).
     for (seg_idx, segment) in SplitOrWhole::new(section_text, job.break_on_newline).enumerate() {
@@ -565,11 +571,19 @@ fn layout_section(
             ctx.is_first_glyph_in_section = true;
         }
 
+        let offset = segment_start;
+        segment_start += segment.len() + 1;
         if segment.is_empty() {
             continue;
         }
 
-        segment_into_runs(fonts, &ctx, segment, &mut runs);
+        let preferred_face = cjk_faces.and_then(|faces| {
+            paragraph
+                .cjk_language
+                .get_or_insert_with(|| paragraph_language(paragraph_at(job, offset)))
+                .and_then(|language| faces[language as usize])
+        });
+        segment_into_runs(fonts, &ctx, segment, preferred_face, &mut runs);
 
         let num_runs = runs.len();
         for (run_idx, run) in runs.iter().enumerate() {
@@ -1485,6 +1499,16 @@ impl RowBreakCandidates {
 
 // ----------------------------------------------------------------------------
 
+fn paragraph_at(job: &LayoutJob, offset: usize) -> &str {
+    if !job.break_on_newline {
+        return &job.text;
+    }
+    let start = job.text[..offset]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    job.text[start..].split('\n').next().unwrap_or_default()
+}
+
 /// Segment text into runs where each run uses a single font face.
 ///
 /// Grapheme clusters are never split across runs: if a combining mark
@@ -1505,6 +1529,7 @@ fn segment_into_runs(
     fonts: &mut FontsImpl,
     ctx: &ShapingContext,
     text: &str,
+    preferred_face: Option<FontFaceKey>,
     out: &mut Vec<TextRun>,
 ) {
     use unicode_segmentation::UnicodeSegmentation as _;
@@ -1530,7 +1555,13 @@ fn segment_into_runs(
             continue;
         }
 
-        let font_key = fonts.resolve_cluster_face(ctx.family, grapheme_str);
+        let font_key = preferred_face
+            .filter(|&face| {
+                grapheme_str.chars().next().is_some_and(|c| {
+                    is_cjk_character(c) && fonts.face_covers(face, c)
+                })
+            })
+            .unwrap_or_else(|| fonts.resolve_cluster_face(ctx.family, grapheme_str));
 
         if fonts.face(font_key).is_none() {
             // The family has no font at all, so there is nothing to shape with.
@@ -1617,6 +1648,132 @@ mod tests {
 
     fn test_fonts() -> FontsImpl {
         FontsImpl::new(TextOptions::default(), FontDefinitions::default())
+    }
+
+    #[test]
+    fn kana_selects_japanese_han_only_in_its_paragraph() {
+        let mut definitions = FontDefinitions::empty();
+        let fixture = include_bytes!("../../tests/fixtures/script-fixture.ttf");
+        for (name, scale) in [("regional", 1.0), ("japanese", 1.5)] {
+            let font = FontData::from_static(fixture).tweak(FontTweak {
+                scale,
+                ..Default::default()
+            });
+            definitions.font_data.insert(name.into(), font.into());
+        }
+        definitions.families.insert(
+            FontFamily::Proportional,
+            vec!["regional".into(), "japanese".into()],
+        );
+        definitions.cjk_fonts.japanese = Some("japanese".into());
+        definitions.cjk_fonts.simplified_chinese = Some("regional".into());
+
+        let mut fonts = Fonts::new(TextOptions::default(), definitions);
+        let mut fonts = fonts.with_pixels_per_point(1.0);
+        let mut job = LayoutJob::default();
+        let format = TextFormat::simple(FontId::proportional(20.0), Color32::WHITE);
+        job.append("中\n中", 0.0, format.clone());
+        job.append(
+            "あ",
+            0.0,
+            TextFormat {
+                color: Color32::RED,
+                ..format.clone()
+            },
+        );
+        job.append("\n中", 0.0, format);
+        let galley = fonts.layout_job(job);
+        let [before, japanese, after] = galley.rows.as_slice() else {
+            panic!("expected three paragraphs");
+        };
+        assert_eq!(
+            japanese.glyphs[0].advance_width,
+            japanese.glyphs[1].advance_width
+        );
+        assert_ne!(
+            before.glyphs[0].advance_width,
+            japanese.glyphs[0].advance_width
+        );
+        assert_eq!(
+            before.glyphs[0].advance_width,
+            after.glyphs[0].advance_width
+        );
+    }
+
+    fn regional_font_definitions() -> FontDefinitions {
+        let mut definitions = FontDefinitions::empty();
+        let family = FontFamily::Proportional;
+        let fixture = include_bytes!("../../tests/fixtures/script-fixture.ttf");
+        let faces = ["simplified", "traditional", "japanese", "korean"];
+        for (index, name) in faces.iter().enumerate() {
+            let font = FontData::from_static(fixture).tweak(FontTweak {
+                scale: 1.0 + index as f32 * 0.25,
+                ..Default::default()
+            });
+            definitions.font_data.insert((*name).into(), font.into());
+        }
+        definitions
+            .families
+            .insert(family, faces.map(String::from).into());
+        definitions.cjk_fonts.japanese = Some("japanese".into());
+        definitions.cjk_fonts.korean = Some("korean".into());
+        definitions.cjk_fonts.traditional_chinese = Some("traditional".into());
+        definitions.cjk_fonts.simplified_chinese = Some("simplified".into());
+
+        definitions
+    }
+
+    #[test]
+    fn each_paragraph_uses_its_own_cjk_face() {
+        let definitions = regional_font_definitions();
+        let mut fonts = Fonts::new(TextOptions::default(), definitions);
+        let mut fonts = fonts.with_pixels_per_point(1.0);
+        let galley = fonts.layout_no_wrap(
+            "漢字ひらがなカタカナ\n한국어\n漢字한국어\n简体中文\n繁體中文\n简體中文\n中文\nあ한漢"
+                .into(),
+            FontId::proportional(20.0),
+            Color32::WHITE,
+        );
+        let advances: Vec<Vec<f32>> = galley
+            .rows
+            .iter()
+            .map(|row| row.glyphs.iter().map(|glyph| glyph.advance_width).collect())
+            .collect();
+        let expected = [
+            (10, 18.0),
+            (3, 21.0),
+            (5, 21.0),
+            (4, 12.0),
+            (4, 15.0),
+            (4, 12.0),
+            (2, 12.0),
+            (3, 21.0),
+        ];
+        assert_eq!(advances, expected.map(|(n, advance)| vec![advance; n]));
+    }
+
+    #[cfg(feature = "default_fonts")]
+    #[test]
+    fn missing_regional_glyph_uses_normal_fallback() {
+        let mut definitions = regional_font_definitions();
+        definitions.font_data.insert(
+            "japanese".into(),
+            FontData::from_static(epaint_default_fonts::UBUNTU_LIGHT).into(),
+        );
+        let mut fonts = Fonts::new(TextOptions::default(), definitions);
+        let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+            "漢あ".into(),
+            FontId::proportional(20.0),
+            Color32::WHITE,
+        );
+        assert_eq!(
+            galley.rows[0]
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.advance_width)
+                .collect::<Vec<_>>(),
+            [12.0, 12.0],
+        );
     }
 
     fn layout_without_fonts(text: &str, policy: MissingGlyphPolicy) -> Arc<Galley> {

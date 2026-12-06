@@ -23,11 +23,12 @@ use epaint_default_fonts::{EMOJI_ICON, NOTO_EMOJI_REGULAR};
 /// # let egui_ctx = FakeEguiCtx {};
 /// let mut fonts = FontDefinitions::default();
 ///
+/// # let font_bytes = include_bytes!("../../tests/fixtures/script-fixture.ttf");
 /// // Install my own font (maybe supporting non-latin characters):
 /// fonts.font_data.insert("my_font".to_owned(),
 ///    std::sync::Arc::new(
 ///        // .ttf and .otf supported
-///        FontData::from_static(include_bytes!("../../../epaint_default_fonts/fonts/Ubuntu-Light.ttf"))
+///        FontData::from_static(font_bytes)
 ///    )
 /// );
 ///
@@ -57,6 +58,23 @@ pub struct FontDefinitions {
     /// the first font and then move to the second, and so on.
     /// So the first font is the primary, and then comes a list of fallbacks in order of priority.
     pub families: BTreeMap<FontFamily, Vec<String>>,
+
+    /// Preferred configured fonts for CJK paragraphs, when present in the current family.
+    pub cjk_fonts: CjkFontPreferences,
+}
+
+/// Names of the configured faces for CJK paragraph layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct CjkFontPreferences {
+    /// Preferred face for Simplified Chinese.
+    pub simplified_chinese: Option<String>,
+    /// Preferred face for Traditional Chinese.
+    pub traditional_chinese: Option<String>,
+    /// Preferred face for Japanese.
+    pub japanese: Option<String>,
+    /// Preferred face for Korean.
+    pub korean: Option<String>,
 }
 
 /// A font to add to [`FontDefinitions`], and which families to add it to.
@@ -188,6 +206,7 @@ impl Default for FontDefinitions {
         Self {
             font_data,
             families,
+            cjk_fonts: Default::default(),
         }
     }
 }
@@ -202,6 +221,7 @@ impl FontDefinitions {
         Self {
             font_data: Default::default(),
             families,
+            cjk_fonts: Default::default(),
         }
     }
 
