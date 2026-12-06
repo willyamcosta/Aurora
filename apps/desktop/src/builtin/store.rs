@@ -1343,8 +1343,9 @@ impl Store {
             ui.add_space(14.0);
 
             let total = ui.available_width();
-            let right_w = (total * 0.34).clamp(300.0, 420.0);
-            let left_w = total - right_w - 24.0;
+            let columns_width = (total - 24.0).max(0.0);
+            let right_w = (total * 0.34).clamp(300.0, 420.0).min(columns_width / 2.0);
+            let left_w = columns_width - right_w;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 24.0;
                 ui.vertical(|ui| {
@@ -2045,13 +2046,61 @@ pub(super) fn query_card(q: store::query::QueryItem) -> Item {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, view_arg};
+    use super::{BrowseInfo, Ctx, Details, Load, Players, Store, Theme, View, view_arg};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn encodes_discovery_routes() {
         assert_eq!(view_arg(&View::Discovery(0)).as_deref(), Some("discovery"));
         assert_eq!(view_arg(&View::Discovery(4)).as_deref(), Some("discovery/4"));
         assert_eq!(view_arg(&View::Browse).as_deref(), Some("browse"));
+    }
+
+    #[test]
+    fn app_page_renders_at_overlay_minimum_width() {
+        render_app_page(260.0);
+    }
+
+    #[test]
+    fn app_page_renders_with_no_available_width() {
+        render_app_page(0.0);
+    }
+
+    fn render_app_page(width: f32) {
+        let egui = egui::Context::default();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut store = test_store(rt.handle().clone(), egui.clone());
+        let theme = Theme::adwaita(false);
+        theme.apply(&egui);
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let state = client::State::default();
+        let local = local::LocalState::default();
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let mut output = egui.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(width);
+            store.app_page(ui, &theme, &mut ctx, TEST_APP);
+        });
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "Test game")));
+    }
+
+    const TEST_APP: model::AppId = 1;
+
+    fn test_store(rt: tokio::runtime::Handle, egui: egui::Context) -> Store {
+        let mut store = Store::new(rt, egui);
+        let details = Details { app_id: TEST_APP, name: "Test game".into(), is_free: true, ..Details::default() };
+        store.details.insert(TEST_APP, Arc::new(Mutex::new(Load::Ready(Arc::new(details)))));
+        store.browse.insert(TEST_APP, Arc::new(Mutex::new(Load::Ready(Arc::new(BrowseInfo::default())))));
+        store.players.insert(TEST_APP, Players {
+            asked: std::time::Instant::now(),
+            slot: Arc::new(Mutex::new(Load::Ready(None))),
+            last: None,
+        });
+        store
     }
 }
 
