@@ -2831,3 +2831,8 @@
 "Ask when starting game" = "Спрашивать при запуске игры"
 "Selected launch option" = "Выбранный вариант запуска"
 "What Play starts. With Ask, Aurora asks each time, like Steam." = "Что запускает «Играть». С «Спрашивать» Aurora спрашивает каждый раз, как Steam."
+
+"Display server" = "Сервер отображения"
+"XWayland lets the in-game overlay capture input." = "XWayland позволяет оверлею перехватывать ввод во время игры."
+"XWayland" = "XWayland"
+"Native Wayland when possible" = "Нативный Wayland, если доступен"

@@ -88,6 +88,25 @@ pub(crate) fn selected_option_picker(ui: &mut egui::Ui, app: &OwnedApp, choices:
     true
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn display_server_picker(ui: &mut egui::Ui, app_id: AppId) {
+    use client::GameDisplayServer::{NativeWayland, XWayland};
+    let label = |choice| match choice {
+        XWayland => t!("XWayland"),
+        NativeWayland => t!("Native Wayland when possible"),
+    };
+    let current = client::game_display_server(app_id);
+    let mut picked = current;
+    egui::ComboBox::from_id_salt(("display-server", app_id)).selected_text(label(current)).width(260.0).show_ui(ui, |ui| {
+        for choice in [XWayland, NativeWayland] {
+            ui.selectable_value(&mut picked, choice, label(choice));
+        }
+    });
+    if picked != current {
+        client::set_game_display_server(app_id, picked);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

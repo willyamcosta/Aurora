@@ -91,6 +91,8 @@ pub struct Prefs {
     /// "Selected Launch Option"); games not listed ask.
     #[serde(default)]
     pub selected_launch_option: std::collections::BTreeMap<model::AppId, usize>,
+    #[serde(default)]
+    pub game_display_servers: std::collections::BTreeMap<model::AppId, client::GameDisplayServer>,
     /// Games whose first-launch anti-cheat warning was accepted.
     pub anti_cheat_acknowledged: BTreeSet<model::AppId>,
     /// Linux: compile a game's shaders before it starts (Settings > Downloads).
@@ -180,6 +182,7 @@ impl Default for Prefs {
             proton_override: None,
             proton_per_app: Default::default(),
             selected_launch_option: Default::default(),
+            game_display_servers: Default::default(),
             anti_cheat_acknowledged: BTreeSet::new(),
             precompile_shaders: true,
             gameplay_downloads: false,
@@ -417,6 +420,7 @@ impl SteamApp {
         client::set_proton_override(prefs.proton_override.clone());
         client::set_app_protons(prefs.proton_per_app.clone());
         client::set_selected_launches(prefs.selected_launch_option.clone());
+        client::set_game_display_servers(prefs.game_display_servers.clone());
         client::set_anti_cheat_acknowledged(prefs.anti_cheat_acknowledged.clone());
         client::set_gameplay_downloads(prefs.gameplay_downloads);
         client::set_controller_settings(prefs.controller.clone());
@@ -909,6 +913,7 @@ impl SteamApp {
         self.prefs.proton_override = client::proton_override();
         self.prefs.proton_per_app = client::app_protons();
         self.prefs.selected_launch_option = client::selected_launches();
+        self.prefs.game_display_servers = client::game_display_servers();
         self.prefs.gameplay_downloads = client::gameplay_downloads();
         self.prefs.controller = client::controller_settings();
         self.prefs.controller_bindings = client::app_bindings();

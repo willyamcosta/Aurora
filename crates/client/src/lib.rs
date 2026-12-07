@@ -15,7 +15,9 @@ pub mod hub;
 pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
+mod game_display;
 mod launch;
+pub use game_display::{GameDisplayServer, game_display_server, game_display_servers, set_game_display_server, set_game_display_servers};
 mod launch_entry;
 pub use launch_entry::{selected_launch, selected_launches, set_selected_launch, set_selected_launches};
 #[cfg(not(windows))]

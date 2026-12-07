@@ -3,6 +3,9 @@
 //! unavailable, compatible games can still use Aurora's steamclient or start
 //! without Steam features.
 
+#[cfg(target_os = "linux")]
+mod display;
+
 use model::{AppId, LaunchOption, OwnedApp};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -654,7 +657,10 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, cmd: Command) 
 fn command(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, connect: &[String]) -> Result<Command, String> {
     #[cfg(not(windows))]
     {
-        let mut cmd = linux::plan(app, install_dir)?.command(app, install_dir);
+        let plan = linux::plan(app, install_dir)?;
+        let mut cmd = plan.command(app, install_dir);
+        #[cfg(target_os = "linux")]
+        display::apply(&mut cmd, crate::game_display_server(app.app_id), plan.display_runtime(), |name| std::env::var_os(name));
         cmd.args(&opts.args).args(connect);
         return Ok(cmd);
     }
@@ -2919,6 +2925,12 @@ mod linux {
     impl Plan {
         pub fn uses_proton(&self) -> bool {
             self.tool.is_some()
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn display_runtime(&self) -> super::display::GameDisplayRuntime {
+            use super::display::GameDisplayRuntime;
+            if self.uses_proton() { GameDisplayRuntime::Proton } else { GameDisplayRuntime::Native }
         }
 
         /// `program args…` inside the game's Proton prefix (install scripts:

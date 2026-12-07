@@ -472,6 +472,10 @@ impl Library {
 
     fn tab_general(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, owned: Option<&OwnedApp>) {
         self.selected_launch_option(ui, t, ctx, owned);
+        #[cfg(target_os = "linux")]
+        section(ui, t, t!("Display server"), t!("XWayland lets the in-game overlay capture input."), |ui| {
+            crate::launch_choice::display_server_picker(ui, app);
+        });
         let steam_opts = ctx.local.steam_launch_options.get(&app).cloned();
         let mut imported = false;
         let s = self.settings_mut(app);

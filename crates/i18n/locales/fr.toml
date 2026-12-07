@@ -2722,3 +2722,8 @@
 "Ask when starting game" = "Demander au lancement du jeu"
 "Selected launch option" = "Option de lancement sélectionnée"
 "What Play starts. With Ask, Aurora asks each time, like Steam." = "Ce que lance Jouer. Avec Demander, Aurora demande à chaque fois, comme Steam."
+
+"Display server" = "Serveur d’affichage"
+"XWayland lets the in-game overlay capture input." = "XWayland permet à l’interface en jeu de capter les entrées."
+"XWayland" = "XWayland"
+"Native Wayland when possible" = "Wayland natif si possible"
