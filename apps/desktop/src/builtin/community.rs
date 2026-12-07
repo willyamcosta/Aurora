@@ -374,27 +374,31 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
         .corner_radius(t.corner())
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let before = input.len();
-                let r = ui.add(
+            let before = input.len();
+            let (edit, clicked) = egui::containers::Sides::new().shrink_left().show(
+                ui,
+                |ui| ui.add(
                     egui::TextEdit::singleline(input)
                         .hint_text(w::text(t!("Message {name}", name = state.persona(friend).name), 14.0, t.text_faint))
                         .font(w::font(14.5))
                         .frame(egui::Frame::NONE)
-                        .desired_width((ui.available_width() - 80.0).max(0.0)),
-                ).with_edit_menu();
-                if input.len() > before && before == 0 {
-                    client.send(Command::Typing { to: friend });
-                }
-                let send = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                chat_attachment_menu(ui, t, client, ChatRecipient::Friend(friend), in_overlay);
-                let clicked = w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked();
-                if (send || clicked) && !input.trim().is_empty() {
-                    client.send(Command::SendMessage { to: friend, text: input.trim().to_string() });
-                    input.clear();
-                    r.request_focus();
-                }
-            });
+                        .desired_width(f32::INFINITY),
+                ).with_edit_menu(),
+                |ui| {
+                    let clicked = w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked();
+                    chat_attachment_menu(ui, t, client, ChatRecipient::Friend(friend), in_overlay);
+                    clicked
+                },
+            );
+            if input.len() > before && before == 0 {
+                client.send(Command::Typing { to: friend });
+            }
+            let send = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (send || clicked) && !input.trim().is_empty() {
+                client.send(Command::SendMessage { to: friend, text: input.trim().to_string() });
+                input.clear();
+                edit.request_focus();
+            }
         });
     let measured = r.response.rect.height();
     if (measured - composer).abs() > 0.5 {
@@ -458,15 +462,14 @@ fn message(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, m: &mode
 
 pub(crate) fn game_invite_card(ui: &mut Ui, t: &Theme, state: &State, inv: &model::GameInvite, mine: bool, join: &mut Option<Action>) {
     let name = state.app_name(inv.app_id).map(String::from).unwrap_or_else(|| t!("App {id}", id = inv.app_id).to_string());
-    let width = ui.available_width().min(380.0);
     egui::Frame::new()
         .fill(t.raised)
         .stroke(Stroke::new(1.0, t.border))
         .corner_radius(t.corner())
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            ui.set_width((width - 16.0).max(0.0));
-            ui.horizontal(|ui| {
+            ui.set_max_width(380.0);
+            ui.horizontal_wrapped(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(107.0, 50.0), Sense::hover());
                 w::image_or_title(ui, t, r, &art::header(inv.app_id), &name, t.corner_small());
                 ui.add_space(4.0);
@@ -474,7 +477,7 @@ pub(crate) fn game_invite_card(ui: &mut Ui, t: &Theme, state: &State, inv: &mode
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let head = if mine { t!("YOU SENT A GAME INVITE") } else { t!("INVITED YOU TO PLAY") };
                     ui.label(w::text_bold(head, 10.5, t.text_faint));
-                    ui.add(egui::Label::new(w::text_bold(&name, 14.0, t.text)).truncate());
+                    ui.label(w::text_bold(&name, 14.0, t.text));
                     if !mine {
                         let label = if inv.connect.is_empty() { t!("Play") } else { t!("Join game") };
                         if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Primary, w::Size::Sm).clicked() {

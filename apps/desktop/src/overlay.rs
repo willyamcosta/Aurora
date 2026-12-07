@@ -1486,6 +1486,8 @@ fn strip_button(ui: &mut Ui, t: &Theme, icon: &str, label: &str, on: bool, badge
 }
 
 
+mod page_tabs;
+
 fn steam_pages_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut Vec<Action>) {
     let screen = ctx.content_rect();
     let pos = pos2(screen.left() + 120.0, STRIP + 24.0);
@@ -1494,82 +1496,9 @@ fn steam_pages_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, action
         if std::mem::take(&mut app.overlay.raise_pages) {
             ctx.move_to_top(ui.layer_id());
         }
-        steam_pages_tabs(app, ui, t, actions);
+        page_tabs::steam_pages_tabs(app, ui, t, actions);
         aurora_page(app, ui, t, actions);
     });
-}
-
-fn steam_pages_tabs(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
-    let specs = app.registry.pages();
-    egui::Frame::new()
-        .fill(t.chrome)
-        .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(t.corner_small())
-        .inner_margin(Margin::same(6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.menu_button(format!("{} {}", icons::PLUS, icons::CARET_DOWN), |ui| {
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        for page in &specs {
-                            if ui.button(i18n::tr_dyn(&page.title)).clicked() {
-                                app.overlay.show_page(page.id.clone(), None);
-                                ui.close();
-                            }
-                        }
-                    });
-                }).response.on_hover_text(t!("Open a tab"));
-                egui::ScrollArea::horizontal().id_salt("steam-pages-tabs").show(ui, |ui| {
-                    let tabs: Vec<_> = app.overlay.pages.iter().map(|tab| {
-                        let title = match (tab.page.as_str(), tab.arg.as_deref()) {
-                            ("store", Some(arg)) => arg.strip_prefix("app:").and_then(|id| id.parse().ok())
-                                .and_then(|id| app.state.app_name(id)).map(str::to_owned),
-                            (page, arg) => crate::builtin::hub::View::from_page(page, arg).map(|view| view.title(&app.state)),
-                        };
-                        let title = title.unwrap_or_else(|| specs.iter().find(|page| page.id == tab.page)
-                            .map(|page| i18n::tr_dyn(&page.title)).unwrap_or_else(|| tab.page.clone()));
-                        (tab.id, title)
-                    }).collect();
-                    for (id, title) in tabs {
-                        let selected = app.overlay.tab == Some(id);
-                        ui.push_id(id, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                if w::nav_tab(ui, t, &title, selected, 32.0).clicked() {
-                                    app.overlay.tab = Some(id);
-                                }
-                                if w::icon_button_sized(ui, t, icons::X, t!("Close tab"), false, 0, 24.0).clicked() {
-                                    app.overlay.pages.retain(|tab| tab.id != id);
-                                    if selected {
-                                        app.overlay.tab = app.overlay.pages.last().map(|tab| tab.id);
-                                    }
-                                }
-                            });
-                        });
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label(w::text(icons::LINK, 15.0, t.link_color()));
-                let submit = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let open = w::button(ui, t, None, t!("Open"), w::Kind::Secondary, w::Size::Sm).clicked();
-                    let input = ui.add(egui::TextEdit::singleline(&mut app.overlay.steam_link)
-                        .hint_text(t!("Paste a Steam link"))
-                        .char_limit(2048)
-                        .desired_width(ui.available_width()));
-                    open || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                }).inner;
-                if submit {
-                    let raw = app.overlay.steam_link.trim();
-                    if crate::links::is_aurora_link(raw) {
-                        app.overlay.pending_steam_links.push(raw.to_owned());
-                        app.overlay.steam_link.clear();
-                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                    } else if !raw.is_empty() {
-                        actions.push(Action::Toast(t!("This Steam link isn't supported.").into()));
-                    }
-                }
-            });
-        });
 }
 
 fn aurora_page(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
@@ -1641,9 +1570,10 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
             ui.set_clip_rect(ui.clip_rect().intersect(bounds));
             ui.multiply_opacity(opacity.max(0.35));
             if active {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(w::text_bold(title, 15.0, t.text)).truncate().selectable(false));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::containers::Sides::new().shrink_left().wrap().show(
+                    &mut ui,
+                    |ui| ui.add(egui::Label::new(w::text_bold(title, 15.0, t.text)).wrap().selectable(false)),
+                    |ui| ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         close = w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked();
                         if win != Win::Pages {
@@ -1653,8 +1583,8 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
                         if s.pinned {
                             ui.add(egui::Slider::new(&mut level, 0.2..=1.0).show_value(false)).on_hover_text(t!("Opacity over the game"));
                         }
-                    });
-                });
+                    }),
+                );
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(4.0);
@@ -1709,12 +1639,11 @@ fn overview_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
             ui.add_space(10.0);
             match app.state.achievements.get(&id).copied() {
                 Some((done, all)) if all > 0 => {
-                    ui.horizontal(|ui| {
-                        ui.label(w::caption_text(&t, t!("ACHIEVEMENTS")));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(w::text(t!("{done} of {all}", done = done, all = all), 12.5, t.text_dim));
-                        });
-                    });
+                    egui::containers::Sides::new().shrink_left().wrap().show(
+                        ui,
+                        |ui| ui.label(w::caption_text(t, t!("ACHIEVEMENTS"))),
+                        |ui| ui.label(w::text(t!("{done} of {all}", done = done, all = all), 12.5, t.text_dim)),
+                    );
                     w::progress(ui, t, done as f32 / all as f32, ui.available_width());
                     ui.add_space(6.0);
                     if w::button(ui, t, Some(icons::TROPHY), t!("View achievements"), w::Kind::Secondary, w::Size::Sm).clicked() {
@@ -1893,62 +1822,45 @@ fn friends_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &
 }
 
 fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, id: model::SteamId, actions: &mut Vec<Action>) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
-    if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
-        return;
-    }
-    let persona = app.state.persona(id);
-    let p = &persona;
-    // The pointer anywhere on the row, its quick buttons included: those take
-    // the hover from the row, and checking the row alone made them flicker.
-    let over = ui.rect_contains_pointer(rect);
-    let hover = over || resp.hovered() || resp.context_menu_opened();
-    if hover || app.overlay.chat_with == Some(crate::builtin::group_chat::ChatTarget::Friend(p.steam_id)) {
-        ui.painter().rect_filled(rect, t.corner_small(), t.surface_hover);
-    }
-    let av = Rect::from_min_size(rect.min + vec2(4.0, 7.0), vec2(32.0, 32.0));
-    let offline = p.state == PersonaState::Offline;
-    if !w::paint_cover(ui, av, &art::avatar(p.avatar_hash.as_deref()), CornerRadius::same(4)) {
-        w::skeleton(ui, t, av, CornerRadius::same(4));
-    }
-    if offline {
-        ui.painter().rect_filled(av, CornerRadius::same(4), Color32::from_black_alpha(110));
-    }
-    let color = crate::shell::status_color(t, p);
-    let name_color = if p.in_game() { t.in_game } else if offline { t.text_dim } else { t.text };
-    ui.painter().text(pos2(av.right() + 10.0, rect.top() + 15.0), Align2::LEFT_CENTER, &p.name, w::font_semibold(13.5), name_color);
-    ui.painter().text(pos2(av.right() + 10.0, rect.top() + 32.0), Align2::LEFT_CENTER, crate::shell::status_text(&app.state, p), w::font(11.5), if offline { t.text_faint } else { color });
-    let unread = app.state.unread.get(&p.steam_id).copied().unwrap_or(0);
-    if unread > 0 {
-        let c = pos2(rect.right() - 14.0, rect.center().y);
-        ui.painter().circle_filled(c, 9.0, t.accent);
-        ui.painter().text(c, Align2::CENTER_CENTER, unread.to_string(), w::font_bold(10.5), Color32::WHITE);
-    }
-    // Quick actions on hover, like Steam's overlay. The invite matches what
-    // the game reports: its lobby, its match (join string), or just the game.
+    let p = &app.state.persona(id);
+    let row_id = egui::Id::unique(("overlay-friend", id));
+    let previous = ui.ctx().read_response(row_id);
+    let over = previous.as_ref().is_some_and(|r| ui.rect_contains_pointer(r.rect));
+    let hover = over || previous.is_some_and(|r| r.context_menu_opened());
+    let selected = app.overlay.chat_with == Some(crate::builtin::group_chat::ChatTarget::Friend(id));
+    let unread = app.state.unread.get(&id).copied().unwrap_or(0);
     let options = crate::shell::invite_options(&app.state);
     let mut invite = None;
-    if over && unread == 0 {
-        let mut x = rect.right() - 6.0;
-        let mut button = |ui: &mut Ui, icon: &str, tip: &str| -> bool {
-            let r = Rect::from_center_size(pos2(x - 14.0, rect.center().y), vec2(28.0, 28.0));
-            x -= 32.0;
-            let b = ui.interact(r, egui::Id::unique(("ov-act", p.steam_id, icon)), Sense::click());
-            ui.painter().rect_filled(r, CornerRadius::same(6), if b.hovered() { t.accent } else { t.raised });
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, w::font(14.0), if b.hovered() { t.on_accent } else { t.text });
-            b.on_hover_text(tip).clicked()
-        };
-        if let Some((best, label)) = options.first() {
-            if button(ui, icons::USER_PLUS, label) {
-                invite = Some(best.clone());
-            }
-        }
-        if button(ui, icons::CHAT, t!("Send a message")) {
-            open_chat(app, p.steam_id, actions);
-        }
-    }
+    let mut chat = false;
+    let resp = ui.scope_builder(egui::UiBuilder::new().id(row_id).sense(Sense::click()), |ui| {
+        let frame = egui::Frame::new()
+            .corner_radius(t.corner_small())
+            .fill(if hover || selected { t.surface_hover } else { Color32::TRANSPARENT })
+            .inner_margin(Margin::symmetric(4, 7));
+        frame.show(ui, |ui| {
+            egui::containers::Sides::new().height(32.0).shrink_left().show(
+                ui,
+                |ui| friend_identity(&app.state, ui, t, p),
+                |ui| {
+                    if unread > 0 {
+                        w::pill(ui, &unread.to_string(), t.on_accent, t.accent);
+                    } else if over {
+                        if w::icon_button_sized(ui, t, icons::CHAT, t!("Send a message"), false, 0, 28.0).clicked() {
+                            chat = true;
+                        }
+                        if let Some((best, label)) = options.first() {
+                            if w::icon_button_sized(ui, t, icons::USER_PLUS, label, false, 0, 28.0).clicked() {
+                                invite = Some(best.clone());
+                            }
+                        }
+                    }
+                },
+            );
+            ui.set_min_width(ui.available_width());
+        });
+    }).response;
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.clicked() {
+    if chat || resp.clicked() {
         open_chat(app, p.steam_id, actions);
     }
     resp.context_menu(|ui| {
@@ -1970,6 +1882,26 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, id: model::SteamId, ac
     if let Some(invite) = invite {
         crate::shell::send_invite(app, p, invite, actions);
     }
+}
+
+fn friend_identity(state: &client::State, ui: &mut Ui, t: &Theme, p: &Persona) {
+    let (avatar, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+    let offline = p.state == PersonaState::Offline;
+    if ui.is_rect_visible(avatar) {
+        if !w::paint_cover(ui, avatar, &art::avatar(p.avatar_hash.as_deref()), CornerRadius::same(4)) {
+            w::skeleton(ui, t, avatar, CornerRadius::same(4));
+        }
+        if offline {
+            ui.painter().rect_filled(avatar, CornerRadius::same(4), Color32::from_black_alpha(110));
+        }
+    }
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let name_color = if p.in_game() { t.in_game } else if offline { t.text_dim } else { t.text };
+        let status_color = if offline { t.text_faint } else { crate::shell::status_color(t, p) };
+        ui.add(egui::Label::new(w::text_semibold(&p.name, 13.5, name_color)).wrap().selectable(false));
+        ui.add(egui::Label::new(w::text(crate::shell::status_text(state, p), 11.5, status_color)).wrap().selectable(false));
+    });
 }
 
 pub(crate) fn open_chat(app: &mut SteamApp, id: SteamId, actions: &mut Vec<Action>) {
@@ -2229,8 +2161,9 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
+                            egui::containers::Sides::new().shrink_left().wrap().show(
+                                ui,
+                                |ui| ui.vertical(|ui| {
                                     ui.label(w::text_semibold(&opt.label, 13.0, t.text));
                                     let kind_lbl = match opt.origin {
                                         client::BindingOrigin::Template => t!("Template"),
@@ -2239,15 +2172,15 @@ fn controller_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions
                                         _ => t!("Configuration"),
                                     };
                                     ui.label(w::text(kind_lbl, 11.5, t.text_dim));
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                }),
+                                |ui| {
                                     if active {
                                         w::pill(ui, t!("Active"), t.play, t.play.gamma_multiply(0.14));
                                     } else if w::button(ui, t, None, t!("Apply"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                         next_choice = Some(opt.choice.clone());
                                     }
-                                });
-                            });
+                                },
+                            );
                         });
                     ui.add_space(4.0);
                 }

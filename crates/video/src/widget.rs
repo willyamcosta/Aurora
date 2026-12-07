@@ -216,8 +216,7 @@ fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullsc
     } else if status == Status::Failed {
         let msg = p.error().unwrap_or_default();
         painter.rect_filled(rect, radius, Color32::from_black_alpha(150));
-        painter.text(rect.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, t!("This video can't be played"), w::font_semibold(15.0), Color32::WHITE);
-        painter.text(rect.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, msg, w::font(11.5), Color32::from_white_alpha(160));
+        playback_error(ui, rect, &msg);
     }
 
     let out = Shown { ended: p.take_ended() };
@@ -245,6 +244,29 @@ fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullsc
         controls(ui, t, rect, p, fullscreen, id);
     }
     out
+}
+
+fn playback_error(ui: &mut Ui, area: Rect, message: &str) {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(t!("This video can't be played"), 0.0, egui::TextFormat {
+        font_id: w::font_semibold(15.0),
+        color: Color32::WHITE,
+        ..Default::default()
+    });
+    job.append(&format!("\n{message}"), 0.0, egui::TextFormat {
+        font_id: w::font(11.5),
+        color: Color32::from_white_alpha(160),
+        ..Default::default()
+    });
+    let mut overlay = ui.new_child(
+        egui::UiBuilder::new().max_rect(area.shrink2(vec2(8.0, 0.0))).layout(
+            egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Center),
+        ),
+    );
+    overlay.add(egui::Label::new(job).wrap().halign(egui::Align::Center).selectable(false));
+    if overlay.min_rect().bottom() > area.bottom() {
+        ui.advance_cursor_after_rect(overlay.min_rect());
+    }
 }
 
 fn unmute(ctx: &egui::Context, p: &mut Player) {
@@ -430,5 +452,29 @@ fn controls(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, fullscreen: bool
                 p.ui.menu = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod playback_error_tests {
+    use super::*;
+
+    #[test]
+    fn narrow_error_text_keeps_natural_word_spacing() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let area = Rect::from_min_size(ui.next_widget_position(), vec2(190.0, 105.0));
+            playback_error(ui, area, "Trailers need FFmpeg. Install it, then restart.");
+        });
+        output.textures_delta.clear();
+        let message = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().contains("Trailers need FFmpeg") => {
+                Some(&text.galley)
+            }
+            _ => None,
+        }).expect("the playback error is painted");
+        assert!(message.rows.len() > 2);
+        assert_eq!(message.job.halign, egui::Align::Center);
+        assert!(!message.job.justify, "wrapped words should keep their natural spacing");
     }
 }

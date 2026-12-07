@@ -1,7 +1,7 @@
 //! Turns the small subset of HTML used in store descriptions into blocks the
 //! UI can lay out natively (headings, paragraphs, bullet points, images).
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub enum Block {
     Heading(String),
     /// Runs of (text, bold).

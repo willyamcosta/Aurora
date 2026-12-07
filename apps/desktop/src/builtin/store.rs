@@ -16,6 +16,8 @@ use store::browse::BrowseInfo;
 use store::{Details, Item, Section, StoreClient, html::Block};
 use ui::{Theme, icons, widgets as w};
 
+mod cards;
+
 #[path = "store_more.rs"]
 mod more;
 #[path = "store_discovery.rs"]
@@ -119,7 +121,6 @@ pub struct Store {
     shelf_page: HashMap<String, usize>,
     shot: usize,
     /// The strip item last scrolled into view, so a new pick gets centered once.
-    shot_centered: Option<usize>,
     /// Games on your account (library + installed), for "In library" marks.
     owned: HashSet<AppId>,
     /// The trailer playing in the media area: (source URL, player).
@@ -213,7 +214,6 @@ impl Store {
             hero_changed: 0.0,
             shelf_page: HashMap::new(),
             shot: 0,
-            shot_centered: None,
             owned: Default::default(),
             trailer: None,
             frames: 0,
@@ -418,7 +418,6 @@ impl Store {
         self.suggest.open = false;
         if let View::App(_) | View::Discovery(_) = view {
             self.shot = 0;
-            self.shot_centered = None;
         }
         // Opened from inside the store: put it in the app's Back history,
         // so Back returns to the previous store page.
@@ -739,7 +738,7 @@ impl Extension for Store {
                 }
             }
             ui.add_space(6.0);
-            w::centered(ui, 1200.0, 28.0, |ui| {
+            w::centered(ui, 1200.0, store_gutter(ui), |ui| {
                 self.subnav(ui, &t, ctx);
             });
             ui.add_space(4.0);
@@ -845,9 +844,8 @@ fn view_key(v: &View) -> String {
     }
 }
 
-/// Padding that clamps i8 margins for very wide windows.
-fn pad_margin(ui: &Ui, max: f32) -> f32 {
-    ((ui.available_width() - max) / 2.0).max(28.0)
+fn store_gutter(ui: &Ui) -> f32 {
+    (ui.available_width() * 0.04).min(28.0)
 }
 
 impl Store {
@@ -862,70 +860,58 @@ impl Store {
     /// Single-line Store bar: Home, Browse dropdown (filters + lists), Discovery queue,
     /// search-as-you-type search box, and Wishlist & Cart on the right.
     fn subnav(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let width = ui.available_width();
-        let (bar, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
-        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
-        let ui = &mut row;
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
 
-        if w::nav_tab_icon(ui, t, Some(icons::SPARKLE), t!("Featured"), self.view == View::Home, 34.0).clicked() {
-            self.open(View::Home);
-        }
-        let in_browse = matches!(self.view, View::Browse | View::Section(_));
-        let browse_btn = w::nav_tab_icon(ui, t, Some(icons::SLIDERS), &format!("{}  {}", t!("Browse|store"), icons::CARET_DOWN), in_browse, 34.0);
-        egui::Popup::from_toggle_button_response(&browse_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(230.0).show(|ui| {
-            w::menu_spacing(ui);
-            if w::menu_item(ui, t, icons::SLIDERS, t!("All games, with filters")).clicked() {
-                self.open(View::Browse);
-                ui.close();
+            if w::nav_tab_icon(ui, t, Some(icons::SPARKLE), t!("Featured"), self.view == View::Home, 34.0).clicked() {
+                self.open(View::Home);
             }
-            let front = self.front_data().and_then(Result::ok);
-            for s in front.as_deref().into_iter().flat_map(|(_, sections)| sections) {
-                let icon = match s.id.as_str() {
-                    "specials" => icons::TAG,
-                    "top_sellers" => icons::FIRE,
-                    "new_releases" => icons::STAR,
-                    _ => icons::CALENDAR,
-                };
-                if w::menu_item(ui, t, icon, &i18n::tr_dyn(&s.title)).clicked() {
-                    self.open(View::Section(s.id.clone()));
+            let in_browse = matches!(self.view, View::Browse | View::Section(_));
+            let browse_btn = w::nav_tab_icon(ui, t, Some(icons::SLIDERS), &format!("{}  {}", t!("Browse|store"), icons::CARET_DOWN), in_browse, 34.0);
+            egui::Popup::from_toggle_button_response(&browse_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(230.0).show(|ui| {
+                w::menu_spacing(ui);
+                if w::menu_item(ui, t, icons::SLIDERS, t!("All games, with filters")).clicked() {
+                    self.open(View::Browse);
                     ui.close();
                 }
+                let front = self.front_data().and_then(Result::ok);
+                for s in front.as_deref().into_iter().flat_map(|(_, sections)| sections) {
+                    let icon = match s.id.as_str() {
+                        "specials" => icons::TAG,
+                        "top_sellers" => icons::FIRE,
+                        "new_releases" => icons::STAR,
+                        _ => icons::CALENDAR,
+                    };
+                    if w::menu_item(ui, t, icon, &i18n::tr_dyn(&s.title)).clicked() {
+                        self.open(View::Section(s.id.clone()));
+                        ui.close();
+                    }
+                }
+            });
+            if ctx.state.steam_id != 0
+                && w::nav_tab_icon(ui, t, Some(icons::STACK), t!("Discovery queue"), matches!(self.view, View::Discovery(_)), 34.0).clicked()
+            {
+                self.open(View::Discovery(0));
             }
-        });
-        if ctx.state.steam_id != 0
-            && w::nav_tab_icon(ui, t, Some(icons::STACK), t!("Discovery queue"), matches!(self.view, View::Discovery(_)), 34.0).clicked()
-        {
-            self.open(View::Discovery(0));
-        }
-        if w::nav_tab_icon(ui, t, Some(icons::GIFT), t!("Points Shop"), self.view == View::Points, 34.0).clicked() {
-            self.open(View::Points);
-        }
-        if let Some((q, _)) = &self.search {
-            let q = q.clone();
-            let (label, view) = match q.split_once(':') {
-                Some((kind, name)) if kind == "developer" || kind == "publisher" => (name.to_string(), View::Creator(kind.to_string(), name.to_string())),
-                _ => (format!("“{q}”"), View::Search(q.clone())),
-            };
-            if ui.available_width() > 540.0 && w::nav_tab_icon(ui, t, Some(icons::SEARCH), &label, self.view == view, 34.0).clicked() {
-                self.open(view);
+            if w::nav_tab_icon(ui, t, Some(icons::GIFT), t!("Points Shop"), self.view == View::Points, 34.0).clicked() {
+                self.open(View::Points);
             }
-        }
+            if let Some((q, _)) = &self.search {
+                let q = q.clone();
+                let (label, view) = match q.split_once(':') {
+                    Some((kind, name)) if kind == "developer" || kind == "publisher" => (name.to_string(), View::Creator(kind.to_string(), name.to_string())),
+                    _ => (format!("“{q}”"), View::Search(q.clone())),
+                };
+                let width = ui.available_width();
+                if w::nav_tab_fitting(ui, t, Some(icons::SEARCH), &label, self.view == view, 34.0, width).clicked() {
+                    self.open(view);
+                }
+            }
 
-        let cart = ctx.state.cart.as_ref().map(|c| c.len()).unwrap_or(0);
-        let wish = self.wishlist_entries(ctx).map(|w| w.len()).unwrap_or(0);
-        let cart_label = format!("{} ({cart})", t!("Cart"));
-        let wish_label = format!("{} ({wish})", t!("Wishlist"));
-        let tab_w = |lbl: &str| ui.painter().layout_no_wrap(lbl.to_string(), w::font_medium(13.0), t.text).size().x + 48.0;
-        let right_reserve = tab_w(&cart_label) + if ctx.state.steam_id != 0 { tab_w(&wish_label) + 6.0 } else { 0.0 } + 16.0;
-        let search_w = (ui.available_width() - right_reserve).clamp(150.0, 320.0);
-        if ui.available_width() > right_reserve + 90.0 {
-            ui.add_space(4.0);
-            self.search_box(ui, t, ctx, search_w);
-        }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            let cart = ctx.state.cart.as_ref().map(|c| c.len()).unwrap_or(0);
+            let wish = self.wishlist_entries(ctx).map(|w| w.len()).unwrap_or(0);
+            let cart_label = format!("{} ({cart})", t!("Cart"));
+            let wish_label = format!("{} ({wish})", t!("Wishlist"));
             if w::nav_tab_icon(ui, t, Some(icons::CART), &cart_label, self.view == View::Cart, 34.0).clicked() {
                 self.open(View::Cart);
             }
@@ -934,6 +920,8 @@ impl Store {
             {
                 self.open(View::Wishlist);
             }
+            let width = ui.available_width().min(320.0);
+            self.search_box(ui, t, ctx, width);
         });
     }
 
@@ -1298,7 +1286,7 @@ impl Store {
 
     fn app_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
         let max = 1200.0;
-        let pad = pad_margin(ui, max);
+        let pad = store_gutter(ui);
         self.touch(id);
         let state = self.details.get(&id).map(|s| match &*s.lock().unwrap() {
             Load::Loading => None,
@@ -1324,7 +1312,7 @@ impl Store {
         };
 
         ui.add_space(6.0);
-        w::centered(ui, max, pad.min(28.0), |ui| {
+        w::centered(ui, max, pad, |ui| {
             ui.horizontal(|ui| {
                 if w::button(ui, t, Some(icons::ARROW_LEFT), t!("Store"), w::Kind::Ghost, w::Size::Sm).clicked() {
                     self.open(View::Home);
@@ -1342,165 +1330,31 @@ impl Store {
             ui.label(w::text_bold(&d.name, 34.0, Color32::WHITE));
             ui.add_space(14.0);
 
-            let total = ui.available_width();
-            let columns_width = (total - 24.0).max(0.0);
-            let right_w = (total * 0.34).clamp(300.0, 420.0).min(columns_width / 2.0);
-            let left_w = columns_width - right_w;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 24.0;
-                ui.vertical(|ui| {
-                    ui.set_width(left_w);
-                    let trailers = self.browse_info(id).map(|b| b.trailers.clone()).unwrap_or_default();
-                    self.media(ui, t, &d, &trailers, left_w);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(right_w);
-                    let (r, _) = ui.allocate_exact_size(vec2(right_w, right_w * 215.0 / 460.0), Sense::hover());
-                    w::image_or_skeleton(ui, t, r, &d.header, t.corner_small());
-                    ui.add_space(8.0);
-                    ui.add(egui::Label::new(w::text(&d.short_description, 14.0, t.text_dim)).wrap());
-                    ui.add_space(10.0);
-                    let info = self.browse_info(id);
-                    egui::Grid::new("app-facts").num_columns(2).spacing(vec2(14.0, 6.0)).show(ui, |ui| {
-                        if let Some(r) = info.as_ref().and_then(|i| i.reviews.clone()) {
-                            ui.label(w::caption_text(&t, t!("REVIEWS")));
-                            ui.horizontal(|ui| {
-                                ui.label(w::text_semibold(i18n::tr_dyn(&r.label), 13.5, review_color(t, r.score)));
-                                ui.label(w::text(t!("({percent}% of {count})", percent = r.percent_positive, count = thousands(r.count)), 12.5, t.text_faint));
-                            });
-                            ui.end_row();
-                        } else if let Some(r) = d.recommendations {
-                            fact(ui, t, t!("REVIEWS"), &format!("{} {}", icons::THUMBS_UP, thousands(r)));
-                        }
-                        if let Some(m) = d.metacritic {
-                            ui.label(w::caption_text(&t, t!("METACRITIC")));
-                            let col = if m >= 75 { Color32::from_rgb(0x66, 0xCC, 0x33) } else if m >= 50 { t.away } else { t.danger };
-                            w::pill(ui, &m.to_string(), Color32::BLACK, col);
-                            ui.end_row();
-                        }
-                        if let Some(n) = self.current_players(id) {
-                            ui.label(w::caption_text(&t, t!("PLAYING NOW")));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 4.0, t.play);
-                                ui.label(w::text_semibold(thousands(n as u64), 13.5, t.text));
-                            })
-                            .response
-                            .on_hover_text(t!("People playing on Steam right now. Updates every minute."));
-                            ui.end_row();
-                        }
-                        fact(ui, t, t!("Release"), &d.release_date);
-                        for (label, kind, names) in [(t!("Developer"), "developer", &d.developers), (t!("Publisher"), "publisher", &d.publishers)] {
-                            if names.is_empty() {
-                                continue;
-                            }
-                            ui.label(w::caption_text(t, label));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                for (i, name) in names.iter().enumerate() {
-                                    if i > 0 {
-                                        ui.label(w::text(", ", 13.0, t.text_dim));
-                                    }
-                                    if link(ui, t, name, 13.0, t.accent).on_hover_text(t!("All games by {name}", name = name)).clicked() {
-                                        self.open_creator(kind, name);
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        // Popular tags (or the genres before tags load); each opens Browse with it.
-                        let tags: Vec<(Option<u32>, String)> = info.as_ref().map(|i| i.tags.iter().take(8).filter_map(|id| Some((Some(*id), self.tag_name(*id)?))).collect()).unwrap_or_default();
-                        let list: Vec<(Option<u32>, String)> = if tags.is_empty() { d.genres.iter().map(|g| (None, g.clone())).collect() } else { tags };
-                        for (id, name) in &list {
-                            if tag_chip(ui, t, name).clicked() {
-                                if let Some(tag) = id.or_else(|| self.tag_by_name(name)) {
-                                    self.open_tag(tag);
-                                }
-                            }
-                        }
-                    });
-                });
-            });
+            let info = self.browse_info(id);
+            let trailers = info.as_ref().map_or(&[][..], |b| b.trailers.as_slice());
+            let players = self.current_players(id);
+            let tags = self.app_tags(&d, info.as_deref());
+            let draw = |ui: &mut Ui, column| {
+                let width = ui.available_width();
+                match column {
+                    w::Column::Main { .. } => self.media(ui, t, &d, trailers, width),
+                    w::Column::Side => self.app_summary(ui, t, &d, info.as_deref(), players, &tags),
+                }
+            };
+            let side = (ui.available_width() * 0.34).min(420.0);
+            let layout = w::ReflowColumns::new(ui, "store media and summary", 24.0, side);
+            layout.show(ui, draw);
             ui.add_space(28.0);
 
-            // Purchase box.
             let owned = ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || ctx.local.games.iter().any(|g| g.app_id == id);
-            w::card(t).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let title = if d.is_free { t!("Play {name}", name = d.name) } else { t!("Buy {name}", name = d.name) };
-                        ui.label(w::text_bold(title, 18.0, t.text));
-                        let (win, mac, lin) = d.platforms;
-                        let mut plats = String::new();
-                        for (on, i) in [(win, icons::WINDOWS), (mac, icons::APPLE), (lin, icons::LINUX)] {
-                            if on {
-                                plats.push_str(i);
-                                plats.push_str("  ");
-                            }
-                        }
-                        ui.label(w::text(plats, 15.0, t.text_dim));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if owned {
-                            if w::button(ui, t, Some(icons::BOOKS), t!("In your library"), w::Kind::Play, w::Size::Lg).clicked() {
-                                ctx.navigate("library", Some(id.to_string()));
-                            }
-                            // Like Steam: you can still buy copies, as gifts.
-                            if let Some(pkg) = d.package_id.filter(|_| !d.is_free) {
-                                ui.add_space(8.0);
-                                let price = d.price.as_ref().map(|p| (p.label(), p.original_label(), p.discount));
-                                self.purchase_actions(ui, t, ctx, id, Some(pkg), &d.name, price.clone(), true);
-                                ui.add_space(8.0);
-                                if let Some((label, original, discount)) = &price {
-                                    w::price_tag(ui, t, label, original.as_deref(), *discount);
-                                }
-                            }
-                        } else if d.is_free {
-                            // Like Steam's "Play Game": the free license goes on the account.
-                            let pending = self.free_pending == Some(id);
-                            let label = if pending { t!("Adding…") } else { t!("Add to library") };
-                            let r = ui.add_enabled_ui(!pending, |ui| w::button(ui, t, Some(icons::PLUS), label, w::Kind::Play, w::Size::Lg)).inner;
-                            if r.on_hover_text(t!("Free to play: adds it to your account, then you can install it")).clicked() {
-                                self.free_pending = Some(id);
-                                ctx.send(client::Command::RequestFreeLicense { app_id: id });
-                            }
-                        } else if d.coming_soon {
-                            w::pill(ui, t!("Coming soon"), t.text, t.raised);
-                            ui.add_space(8.0);
-                            self.purchase_actions(ui, t, ctx, id, None, &d.name, None, false);
-                        } else {
-                            let price = d.price.as_ref().map(|p| (p.label(), p.original_label(), p.discount));
-                            self.purchase_actions(ui, t, ctx, id, d.package_id, &d.name, price, false);
-                            ui.add_space(8.0);
-                            if let Some(p) = &d.price {
-                                if let Some(c) = p.final_ {
-                                    self.log_price(id, c);
-                                }
-                            }
-                            match &d.price {
-                                Some(p) => w::price_tag(ui, t, &p.label(), p.original_label().as_deref(), p.discount),
-                                None => {
-                                    ui.label(w::text_semibold(d.price_text.clone().unwrap_or_default(), 15.0, t.text));
-                                }
-                            }
-                        }
-                    });
-                });
-            });
+            self.purchase_card(ui, t, ctx, id, &d, owned);
             ui.add_space(12.0);
             self.reviews_card(ui, t, id, &d.name, owned);
             ui.add_space(28.0);
 
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 24.0;
-                ui.vertical(|ui| {
-                    ui.set_width(left_w);
+            layout.show_aligned(ui, |ui, column| match column {
+                w::Column::Main { .. } => {
+                    let left_w = ui.available_width();
                     if !d.is_free {
                         self.price_history(ui, t, id);
                     }
@@ -1508,15 +1362,9 @@ impl Store {
                     blocks(ui, t, &d.about, left_w);
                     ui.add_space(24.0);
                     w::section(ui, t, t!("System requirements"), None);
-                    ui.columns(2, |cols| {
-                        cols[0].label(w::text_semibold(t!("Minimum"), 14.0, t.text_dim));
-                        blocks(&mut cols[0], t, &d.requirements_min, left_w / 2.0);
-                        cols[1].label(w::text_semibold(t!("Recommended"), 14.0, t.text_dim));
-                        blocks(&mut cols[1], t, &d.requirements_rec, left_w / 2.0);
-                    });
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(right_w);
+                    requirements(ui, t, &d);
+                }
+                w::Column::Side => {
                     self.relevance(ui, t, ctx, id, &d);
                     ui.add_space(12.0);
                     if !d.categories.is_empty() {
@@ -1544,14 +1392,100 @@ impl Store {
                             }
                         }
                     });
-                });
+                }
             });
         });
+    }
+
+    fn app_summary(&mut self, ui: &mut Ui, t: &Theme, d: &Details, info: Option<&BrowseInfo>, players: Option<u32>, tags: &[(Option<u32>, String)]) {
+        let width = ui.available_width();
+        if !ui.is_sizing_pass() {
+            let (r, _) = ui.allocate_exact_size(vec2(width, width * 215.0 / 460.0), Sense::hover());
+            w::image_or_skeleton(ui, t, r, &d.header, t.corner_small());
+            ui.add_space(8.0);
+        }
+        ui.label(w::text(&d.short_description, 14.0, t.text_dim));
+        ui.add_space(10.0);
+        self.app_facts(ui, t, d, info, players);
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (id, name) in tags {
+                if tag_chip(ui, t, name).clicked() {
+                    if let Some(tag) = id.or_else(|| self.tag_by_name(name)) {
+                        self.open_tag(tag);
+                    }
+                }
+            }
+        });
+    }
+
+    fn app_tags(&mut self, details: &Details, info: Option<&BrowseInfo>) -> Vec<(Option<u32>, String)> {
+        let tags: Vec<_> = info.into_iter().flat_map(|i| i.tags.iter().take(8))
+            .filter_map(|&id| self.tag_name(id).map(|name| (Some(id), name)))
+            .collect();
+        if tags.is_empty() {
+            details.genres.iter().cloned().map(|name| (None, name)).collect()
+        } else {
+            tags
+        }
+    }
+
+    fn app_facts(&mut self, ui: &mut Ui, t: &Theme, d: &Details, info: Option<&BrowseInfo>, players: Option<u32>) {
+        if let Some(r) = info.and_then(|i| i.reviews.as_ref()) {
+            fact_row(ui, t, t!("REVIEWS"), |ui| {
+                ui.label(w::text_semibold(i18n::tr_dyn(&r.label), 13.5, review_color(t, r.score)));
+                ui.label(w::text(t!("({percent}% of {count})", percent = r.percent_positive, count = thousands(r.count)), 12.5, t.text_faint));
+            });
+        } else if let Some(r) = d.recommendations {
+            fact(ui, t, t!("REVIEWS"), &format!("{} {}", icons::THUMBS_UP, thousands(r)));
+        }
+        if let Some(m) = d.metacritic {
+            fact_row(ui, t, t!("METACRITIC"), |ui| {
+                let col = if m >= 75 { Color32::from_rgb(0x66, 0xCC, 0x33) } else if m >= 50 { t.away } else { t.danger };
+                w::pill(ui, &m.to_string(), Color32::BLACK, col);
+            });
+        }
+        if let Some(n) = players {
+            fact_row(ui, t, t!("PLAYING NOW"), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, t.play);
+                ui.label(w::text_semibold(thousands(n as u64), 13.5, t.text));
+            }).on_hover_text(t!("People playing on Steam right now. Updates every minute."));
+        }
+        fact(ui, t, t!("Release"), &d.release_date);
+        for (label, kind, names) in [(t!("Developer"), "developer", &d.developers), (t!("Publisher"), "publisher", &d.publishers)] {
+            if names.is_empty() {
+                continue;
+            }
+            fact_row(ui, t, label, |ui| {
+                for (i, name) in names.iter().enumerate() {
+                    if i > 0 {
+                        ui.label(w::text(", ", 13.0, t.text_dim));
+                    }
+                    if link(ui, t, name, 13.0, t.accent).on_hover_text(t!("All games by {name}", name = name)).clicked() {
+                        self.open_creator(kind, name);
+                    }
+                }
+            });
+        }
     }
 
     fn media(&mut self, ui: &mut Ui, t: &Theme, d: &Details, trailers: &[store::browse::Trailer], width: f32) {
         // Trailers come first in the strip, like on Steam. `self.shot` counts
         // trailers first, then screenshots.
+        if ui.is_sizing_pass() {
+            ui.set_min_width(width);
+            if !trailers.is_empty() || !d.screenshots.is_empty() {
+                gallery_controls(ui, |ui| {
+                    gallery_arrow(ui, t, icons::CARET_LEFT);
+                    ui.allocate_exact_size(GALLERY_THUMBNAIL, Sense::hover());
+                    gallery_arrow(ui, t, icons::CARET_RIGHT);
+                });
+            }
+            return;
+        }
         let n_tr = trailers.len();
         let total = n_tr + d.screenshots.len();
         if total == 0 {
@@ -1609,7 +1543,7 @@ impl Store {
             self.step_shot(1, total);
         }
         ui.add_space(8.0);
-        self.strip(ui, t, d, trailers, width);
+        self.strip(ui, t, d, trailers);
     }
 
     /// Move the highlight by one, wrapping around.
@@ -1619,66 +1553,78 @@ impl Store {
 
     /// The thumbnail strip: arrows at both ends, and the picked thumbnail
     /// scrolls to the middle, like Steam's.
-    fn strip(&mut self, ui: &mut Ui, t: &Theme, d: &Details, trailers: &[store::browse::Trailer], width: f32) {
+    fn strip(&mut self, ui: &mut Ui, t: &Theme, d: &Details, trailers: &[store::browse::Trailer]) {
         let n_tr = trailers.len();
         let total = n_tr + d.screenshots.len();
-        let arrow_w = 28.0;
-        let center_now = self.shot_centered != Some(self.shot);
         let mut pick = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let arrow = |ui: &mut Ui, icon: &str| -> bool {
-                let (r, b) = ui.allocate_exact_size(vec2(arrow_w, 72.0), Sense::click());
-                let hover = ui.ctx().animate_bool_with_time(b.id, b.hovered(), 0.1);
-                ui.painter().rect_filled(r, t.corner_small(), w::mix(t.raised, t.surface_hover, hover));
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, w::font(18.0), w::mix(t.text_dim, t.text, hover));
-                b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-            };
-            if arrow(ui, icons::CARET_LEFT) && total > 0 {
-                pick = Some((self.shot + total - 1) % total);
+        gallery_controls(ui, |ui| {
+            if gallery_arrow(ui, t, icons::CARET_LEFT) {
+                self.step_shot(-1, total);
             }
-            let inner = (width - 2.0 * (arrow_w + 6.0)).max(100.0);
-            ui.allocate_ui(vec2(inner, 80.0), |ui| {
-                egui::ScrollArea::horizontal().id_salt("shots").max_width(inner).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for i in 0..total {
-                            let (r, resp) = ui.allocate_exact_size(vec2(128.0, 72.0), Sense::click());
-                            if i < n_tr {
-                                let tr = &trailers[i];
-                                w::image_or_skeleton(ui, t, r, &tr.thumbnail, t.corner_small());
-                                ui.painter().circle_filled(r.center(), 14.0, Color32::from_black_alpha(150));
-                                ui.painter().text(r.center() + vec2(1.5, 0.0), Align2::CENTER_CENTER, icons::PLAY, w::font(14.0), Color32::WHITE);
-                            } else {
-                                w::image_or_skeleton(ui, t, r, &d.screenshots[i - n_tr].thumb, t.corner_small());
-                            }
-                            if i == self.shot {
-                                ui.painter().rect_stroke(r, t.corner_small(), Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
-                                if center_now {
-                                    resp.scroll_to_me(Some(Align::Center));
-                                }
-                            } else if !resp.hovered() {
-                                ui.painter().rect_filled(r, t.corner_small(), Color32::from_black_alpha(90));
-                            }
-                            let resp = if i < n_tr { resp.on_hover_text(&trailers[i].name) } else { resp };
-                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                pick = Some(i);
-                            }
-                        }
-                    });
-                });
-            });
-            if arrow(ui, icons::CARET_RIGHT) && total > 0 {
-                pick = Some((self.shot + 1) % total);
+            for i in 0..total {
+                if gallery_thumbnail(ui, t, d, trailers, i, self.shot) {
+                    pick = Some(i);
+                }
+            }
+            if gallery_arrow(ui, t, icons::CARET_RIGHT) {
+                self.step_shot(1, total);
             }
         });
-        if center_now {
-            self.shot_centered = Some(self.shot);
-        }
         if let Some(i) = pick {
             self.shot = i;
         }
     }
+}
+
+const GALLERY_THUMBNAIL: egui::Vec2 = vec2(128.0, 72.0);
+
+fn gallery_controls(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        contents(ui);
+    });
+}
+
+fn gallery_arrow(ui: &mut Ui, t: &Theme, icon: &str) -> bool {
+    let (r, button) = ui.allocate_exact_size(vec2(28.0, GALLERY_THUMBNAIL.y), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(button.id, button.hovered(), 0.1);
+    ui.painter().rect_filled(r, t.corner_small(), w::mix(t.raised, t.surface_hover, hover));
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, w::font(18.0), t.text);
+    button.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn gallery_thumbnail(ui: &mut Ui, t: &Theme, d: &Details, trailers: &[store::browse::Trailer], i: usize, selected: usize) -> bool {
+    let (r, resp) = ui.allocate_exact_size(GALLERY_THUMBNAIL, Sense::click());
+    if let Some(trailer) = trailers.get(i) {
+        w::image_or_skeleton(ui, t, r, &trailer.thumbnail, t.corner_small());
+        ui.painter().circle_filled(r.center(), 14.0, Color32::from_black_alpha(150));
+        ui.painter().text(r.center() + vec2(1.5, 0.0), Align2::CENTER_CENTER, icons::PLAY, w::font(14.0), Color32::WHITE);
+    } else {
+        w::image_or_skeleton(ui, t, r, &d.screenshots[i - trailers.len()].thumb, t.corner_small());
+    }
+    if i == selected {
+        ui.painter().rect_stroke(r, t.corner_small(), Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+    } else if !resp.hovered() {
+        ui.painter().rect_filled(r, t.corner_small(), Color32::from_black_alpha(90));
+    }
+    let resp = if let Some(trailer) = trailers.get(i) { resp.on_hover_text(&trailer.name) } else { resp };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn requirements(ui: &mut Ui, t: &Theme, details: &Details) {
+    let draw = |ui: &mut Ui, column| {
+        let (label, body) = match column {
+            w::Column::Main { .. } => (t!("Minimum"), &details.requirements_min),
+            w::Column::Side => (t!("Recommended"), &details.requirements_rec),
+        };
+        ui.label(w::text_semibold(label, 14.0, t.text_dim));
+        let width = ui.available_width();
+        blocks(ui, t, body, width);
+    };
+    let gap = ui.spacing().item_spacing.x;
+    let half = (ui.available_width() - gap) / 2.0;
+    let layout = w::ReflowColumns::new(ui, "store requirements", gap, half);
+    layout.show(ui, draw);
 }
 
 /// Text that underlines on hover, like Steam's store links.
@@ -1702,9 +1648,16 @@ fn tag_chip(ui: &mut Ui, t: &Theme, name: &str) -> egui::Response {
 }
 
 fn fact(ui: &mut Ui, t: &Theme, label: &str, value: &str) {
-    ui.label(w::caption_text(t, label));
-    ui.add(egui::Label::new(w::text(value, 13.0, t.text)).truncate());
-    ui.end_row();
+    fact_row(ui, t, label, |ui| {
+        ui.label(w::text(value, 13.0, t.text));
+    });
+}
+
+fn fact_row(ui: &mut Ui, t: &Theme, label: &str, contents: impl FnOnce(&mut Ui)) -> egui::Response {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(w::caption_text(t, label));
+        contents(ui);
+    }).response
 }
 
 pub(crate) fn thousands(n: u64) -> String {
@@ -1809,6 +1762,10 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
             Block::Image(url) => {
                 ui.add_space(6.0);
                 let max_w = width.min(860.0);
+                if ui.is_sizing_pass() {
+                    ui.set_min_width(max_w);
+                    continue;
+                }
                 let sized = crate::sized_images::inline_url(url, max_w, 1200.0, ui.ctx().pixels_per_point());
                 ui.add(egui::Image::new(sized).max_width(max_w).corner_radius(t.corner_small()));
                 ui.add_space(6.0);
@@ -1877,66 +1834,6 @@ impl Store {
                 row(ui, icons::CALENDAR, t.accent, t!("Not released yet").to_string());
             }
         });
-    }
-}
-
-impl Store {
-    /// Reviews, right under the purchase box like on Steam: the score, and
-    /// big buttons to read what players say or write your own.
-    fn reviews_card(&mut self, ui: &mut Ui, t: &Theme, id: AppId, name: &str, owned: bool) {
-        let info = self.browse_info(id);
-        let tint = info.as_ref().and_then(|i| i.reviews.as_ref()).map(|r| review_color(t, r.score)).unwrap_or(t.accent);
-        egui::Frame::new()
-            .fill(w::mix(t.surface, tint, 0.10))
-            .stroke(egui::Stroke::new(1.0, w::mix(t.border, tint, 0.45)))
-            .corner_radius(t.corner())
-            .inner_margin(Margin::symmetric(20, 16))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(w::text(icons::CHATS, 26.0, tint));
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.label(w::text_bold(t!("Player reviews"), 17.0, t.text));
-                        match info.as_ref().and_then(|i| i.reviews.clone()) {
-                            Some(r) => {
-                                ui.horizontal(|ui| {
-                                    ui.label(w::text_semibold(i18n::tr_dyn(&r.label), 14.5, tint));
-                                    ui.label(w::text(t!("({percent}% of {count})", percent = r.percent_positive, count = thousands(r.count)), 13.0, t.text_dim));
-                                });
-                            }
-                            None => {
-                                ui.label(w::text(t!("See what players think of {name}.", name = name), 13.0, t.text_dim));
-                            }
-                        }
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if owned && w::button(ui, t, Some(icons::NOTE), t!("Write a review"), w::Kind::Play, w::Size::Lg).clicked() {
-                            self.reviews = Some(super::reviews::ReviewWindow::new(id, name, owned, true));
-                        }
-                        if w::button(ui, t, Some(icons::THUMBS_UP), t!("Read reviews"), w::Kind::Primary, w::Size::Lg).clicked() {
-                            self.reviews = Some(super::reviews::ReviewWindow::new(id, name, owned, false));
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    ui.label(w::text(t!("Browse by:"), 12.5, t.text_dim));
-                    let presets = [
-                        (t!("Most helpful"), model::ReviewFilter::default()),
-                        (t!("Most recent"), model::ReviewFilter { order: model::ReviewOrder::Recent, ..Default::default() }),
-                        (t!("Funniest"), model::ReviewFilter { order: model::ReviewOrder::Funny, ..Default::default() }),
-                        (t!("Positive|review"), model::ReviewFilter { kind: model::ReviewKind::Positive, ..Default::default() }),
-                        (t!("Negative|review"), model::ReviewFilter { kind: model::ReviewKind::Negative, ..Default::default() }),
-                    ];
-                    for (label, filter) in presets {
-                        if w::chip(ui, t, label, false).clicked() {
-                            self.reviews = Some(super::reviews::ReviewWindow::with_filter(id, name, owned, false, filter));
-                        }
-                    }
-                });
-            });
     }
 }
 
@@ -2045,7 +1942,9 @@ pub(super) fn query_card(q: store::query::QueryItem) -> Item {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    mod reflow_issues;
+
     use super::{BrowseInfo, Ctx, Details, Load, Players, Store, Theme, View, view_arg};
     use std::sync::{Arc, Mutex};
 
@@ -2092,15 +1991,37 @@ mod tests {
 
     fn test_store(rt: tokio::runtime::Handle, egui: egui::Context) -> Store {
         let mut store = Store::new(rt, egui);
-        let details = Details { app_id: TEST_APP, name: "Test game".into(), is_free: true, ..Details::default() };
-        store.details.insert(TEST_APP, Arc::new(Mutex::new(Load::Ready(Arc::new(details)))));
-        store.browse.insert(TEST_APP, Arc::new(Mutex::new(Load::Ready(Arc::new(BrowseInfo::default())))));
-        store.players.insert(TEST_APP, Players {
+        seed_store_page(&mut store, TEST_APP);
+        store
+    }
+
+    pub(crate) fn seed_store_page(store: &mut Store, id: model::AppId) {
+        let details = Details {
+            app_id: id,
+            name: "Test game".into(),
+            short_description: "A store page with a review score and player count.".into(),
+            is_free: true,
+            screenshots: vec![store::Screenshot { thumb: String::new(), full: String::new() }],
+            genres: vec!["Action".into(), "Role-playing".into()],
+            ..Details::default()
+        };
+        let browse = BrowseInfo {
+            app_id: id,
+            reviews: Some(store::browse::Reviews {
+                label: "Overwhelmingly Positive".into(),
+                percent_positive: 98,
+                count: 123_456,
+                score: 9,
+            }),
+            ..BrowseInfo::default()
+        };
+        store.details.insert(id, Arc::new(Mutex::new(Load::Ready(Arc::new(details)))));
+        store.browse.insert(id, Arc::new(Mutex::new(Load::Ready(Arc::new(browse)))));
+        store.players.insert(id, Players {
             asked: std::time::Instant::now(),
-            slot: Arc::new(Mutex::new(Load::Ready(None))),
+            slot: Arc::new(Mutex::new(Load::Ready(Some(1234)))),
             last: None,
         });
-        store
     }
 }
 
